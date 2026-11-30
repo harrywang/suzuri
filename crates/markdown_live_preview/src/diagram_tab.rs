@@ -173,9 +173,18 @@ pub(crate) fn write_diagram_png(
         .as_bytes(0)
         .context("the diagram rendered no pixels")?
         .to_vec();
-    // gpui stores frames as BGRA.
+    // The image viewer draws a checkerboard behind transparency, so the
+    // diagram is flattened onto the editor background it is drawn for.
+    let background = gpui::Rgba::from(theme.background);
+    let background = [background.r, background.g, background.b].map(|channel| channel * 255.0);
     for pixel in pixels.chunks_exact_mut(4) {
+        // gpui stores frames as BGRA with straight alpha.
         pixel.swap(0, 2);
+        let alpha = pixel[3] as f32 / 255.0;
+        for (channel, background) in pixel.iter_mut().zip(background) {
+            *channel = (*channel as f32 * alpha + background * (1.0 - alpha)).round() as u8;
+        }
+        pixel[3] = 255;
     }
     let buffer = image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, pixels)
         .context("the diagram's pixel buffer has the wrong size")?;

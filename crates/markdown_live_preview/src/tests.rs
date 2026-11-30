@@ -7942,6 +7942,79 @@ async fn test_open_diagram_button_only_on_mermaid_blocks(cx: &mut TestAppContext
     );
 }
 
+#[gpui::test]
+async fn test_open_diagram_click_keeps_the_block_rendered(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(WIDE_MERMAID_NOTE);
+    settle_mermaid(&mut cx);
+    let block = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should render as a block");
+    cx.cx
+        .simulate_mouse_move(block.center(), None, Modifiers::default());
+    cx.executor().run_until_parked();
+    let button = cx
+        .cx
+        .debug_bounds("mdlp-open-diagram")
+        .expect("the button should render");
+    let selection_before = cx.update_editor(|editor, _, cx| {
+        editor
+            .selections
+            .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
+            .range()
+    });
+    cx.cx.simulate_click(button.center(), Modifiers::default());
+    settle_mermaid(&mut cx);
+
+    assert!(
+        cx.cx.debug_bounds("mdlp-prose-block").is_some(),
+        "clicking the button must not reveal the diagram's source"
+    );
+    let selection_after = cx.update_editor(|editor, _, cx| {
+        editor
+            .selections
+            .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
+            .range()
+    });
+    assert_eq!(selection_before, selection_after);
+}
+
+/// A diagram wider than the note keeps its natural size and scrolls sideways
+/// rather than shrinking to the editor's width (zed#61051), which the docs
+/// promise. A fitted diagram would get shorter in a narrow window.
+#[gpui::test]
+async fn test_wide_mermaid_keeps_natural_size_in_narrow_window(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {"
+        ˇplain line
+
+        ```mermaid
+        flowchart LR
+          A[Alpha alpha alpha] --> B[Bravo bravo bravo] --> C[Charlie charlie charlie] --> D[Delta delta delta] --> E[Echo echo echo] --> F[Foxtrot foxtrot] --> G[Golf golf golf] --> H[Hotel hotel] --> I[India india] --> J[Juliet juliet] --> K[Kilo kilo kilo] --> L[Lima lima lima]
+        ```
+
+        after
+    "});
+    settle_mermaid(&mut cx);
+    let wide = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should render as a block");
+    cx.cx
+        .simulate_resize(gpui::size(gpui::px(600.), gpui::px(1080.)));
+    settle_mermaid(&mut cx);
+    let narrow = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should still render");
+    assert!(narrow.size.width < wide.size.width);
+    assert_eq!(
+        narrow.size.height, wide.size.height,
+        "a wide diagram should scroll, not shrink, in a narrow window"
+    );
+}
+
 #[test]
 fn test_mermaid_diagram_source() {
     use crate::diagram_tab::mermaid_diagram_source;
@@ -7993,8 +8066,14 @@ fn test_diagram_png_is_sharper_than_inline(cx: &mut TestAppContext) {
         "expected about 3x the natural width {natural:?}, got {}",
         png.width()
     );
+    let pixels = png.to_rgba8();
     assert!(
-        png.to_rgba8().pixels().any(|pixel| pixel.0[3] > 0),
+        pixels.pixels().all(|pixel| pixel.0[3] == 255),
+        "the image viewer draws a checkerboard behind transparency"
+    );
+    let corner = *pixels.get_pixel(0, 0);
+    assert!(
+        pixels.pixels().any(|pixel| *pixel != corner),
         "the diagram should not be blank"
     );
 
