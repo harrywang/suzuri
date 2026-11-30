@@ -1375,6 +1375,11 @@ enum FrontmatterValue {
     Scalar(String),
     /// A YAML block list or inline `[a, b]` array, rendered as pills.
     List(Vec<String>),
+    /// A nested YAML mapping, summarized by its direct children as
+    /// `key: value` pills (`key: …` when a child nests further). Edited only
+    /// through the source view, since an in-place rewrite of the parent line
+    /// would leave the children orphaned.
+    Mapping(Vec<String>),
 }
 
 struct AppliedBlock {
@@ -7659,6 +7664,8 @@ fn parse_frontmatter_properties(source: &str) -> Vec<FrontmatterProperty> {
         let value_span = line_start + value_start..line_start + line.len();
         let value = if raw_value.is_empty() {
             let mut items = Vec::new();
+            let mut entries = Vec::new();
+            let mut child_indent = None;
             while let Some((_, next)) = lines.get(index).copied() {
                 let next_trimmed = next.trim();
                 let continues = !next_trimmed.is_empty()
@@ -7666,18 +7673,38 @@ fn parse_frontmatter_properties(source: &str) -> Vec<FrontmatterProperty> {
                 if !continues {
                     break;
                 }
+                index += 1;
                 if let Some(item) = next_trimmed.strip_prefix('-') {
                     let item = unquote(item.trim());
                     if !item.is_empty() {
                         items.push(item.to_string());
                     }
+                    continue;
                 }
-                index += 1;
+                if next_trimmed.starts_with('#') {
+                    continue;
+                }
+                let indent = next.len() - next.trim_start().len();
+                if *child_indent.get_or_insert(indent) != indent {
+                    continue;
+                }
+                let Some((child_key, child_value)) = next_trimmed.split_once(':') else {
+                    continue;
+                };
+                let child_value = unquote(child_value.trim());
+                let child_value = if child_value.is_empty() {
+                    "…"
+                } else {
+                    child_value
+                };
+                entries.push(format!("{}: {child_value}", child_key.trim()));
             }
-            if items.is_empty() {
-                FrontmatterValue::Scalar(String::new())
-            } else {
+            if !items.is_empty() {
                 FrontmatterValue::List(items)
+            } else if !entries.is_empty() {
+                FrontmatterValue::Mapping(entries)
+            } else {
+                FrontmatterValue::Scalar(String::new())
             }
         } else if let Some(inner) = raw_value
             .strip_prefix('[')
@@ -8118,7 +8145,7 @@ fn render_frontmatter_block(
                 div().w_full().child(active_editor).into_any_element()
             } else {
                 match &property.value {
-                    FrontmatterValue::List(items) => h_flex()
+                    FrontmatterValue::List(items) | FrontmatterValue::Mapping(items) => h_flex()
                         .id(("mdlp-property-list", index))
                         .flex_wrap()
                         .gap_1()
@@ -8130,7 +8157,13 @@ fn render_frontmatter_block(
                                 .bg(colors.element_background)
                                 .child(SharedString::from(item.clone()))
                         }))
-                        .tooltip(ui::Tooltip::text("Edit list in source"))
+                        .tooltip(ui::Tooltip::text(
+                            if matches!(property.value, FrontmatterValue::List(_)) {
+                                "Edit list in source"
+                            } else {
+                                "Edit in source"
+                            },
+                        ))
                         .on_mouse_down(MouseButton::Left, {
                             let reveal_source = reveal_source.clone();
                             move |_, window, cx| {

@@ -684,11 +684,11 @@ fn test_parse_frontmatter_properties() {
 
     let scalar = |value: &FrontmatterValue| match value {
         FrontmatterValue::Scalar(text) => text.clone(),
-        FrontmatterValue::List(_) => panic!("expected scalar"),
+        _ => panic!("expected scalar"),
     };
     let list = |value: &FrontmatterValue| match value {
         FrontmatterValue::List(items) => items.clone(),
-        FrontmatterValue::Scalar(_) => panic!("expected list"),
+        _ => panic!("expected list"),
     };
 
     assert_eq!(by_key[0].0, "title");
@@ -704,6 +704,37 @@ fn test_parse_frontmatter_properties() {
     // (quoted) text, so an in-place rewrite replaces exactly the value.
     let title = &properties[0];
     assert_eq!(&source[title.value_span.clone()], " \"Some Note\"");
+}
+
+#[test]
+fn test_parse_frontmatter_nested_mapping() {
+    // Issue #207: a nested mapping used to show as "Empty".
+    let source = indoc::indoc! {r#"
+        ---
+        period:
+          start: "2026-03"
+          end: "2026-09"
+        venue:
+          # where it was held
+          name: ICIS
+          location:
+            city: Bangkok
+        title: After
+        ---"#};
+
+    let properties = parse_frontmatter_properties(source);
+    assert_eq!(properties.len(), 3);
+    assert!(matches!(
+        &properties[0].value,
+        FrontmatterValue::Mapping(entries) if entries == &["start: 2026-03", "end: 2026-09"]
+    ));
+    // Only direct children are summarized; a child that nests further
+    // shows as `key: …`.
+    assert!(matches!(
+        &properties[1].value,
+        FrontmatterValue::Mapping(entries) if entries == &["name: ICIS", "location: …"]
+    ));
+    assert!(matches!(&properties[2].value, FrontmatterValue::Scalar(text) if text == "After"));
 }
 
 #[test]
