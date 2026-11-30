@@ -4031,6 +4031,8 @@ async fn test_resolve_embed_target(cx: &mut TestAppContext) {
         "/vault/notes/Method.md",
         "/vault/notes/deep/Method.md",
         "/vault/archive/Index.md",
+        "/vault/Index.qmd",
+        "/vault/notes/Analysis.qmd",
     ] {
         fs.insert_file(path, Vec::new()).await;
     }
@@ -4065,6 +4067,21 @@ async fn test_resolve_embed_target(cx: &mut TestAppContext) {
     assert_eq!(
         resolve(None, "notes/Method.md", cx),
         Some(PathBuf::from("/vault/notes/Method.md"))
+    );
+    // Quarto documents are notes too. A bare name still prefers the `.md`
+    // note, whose path matches it in full; spelling out `.qmd` picks the
+    // Quarto document.
+    assert_eq!(
+        resolve(None, "Analysis", cx),
+        Some(PathBuf::from("/vault/notes/Analysis.qmd"))
+    );
+    assert_eq!(
+        resolve(Some("/vault"), "Index", cx),
+        Some(PathBuf::from("/vault/Index.md"))
+    );
+    assert_eq!(
+        resolve(None, "Index.qmd", cx),
+        Some(PathBuf::from("/vault/Index.qmd"))
     );
     assert_eq!(resolve(None, "Nowhere", cx), None);
 }
@@ -4593,6 +4610,75 @@ async fn test_bare_in_text_citations_chip_and_flag_like_bracketed(cx: &mut TestA
         highlighted_texts(&editor, CITATION_UNKNOWN, cx),
         vec!["@somehandle"],
         "the bare key that resolves to nothing flags, like a bracketed one"
+    );
+}
+
+const QUARTO_CROSS_REFERENCES: &str = "See @fig-plot and [@tbl-a; @tbl-b], as @sec-intro and \
+     [@smith2020] show, while @fig- and @nonsense-x are not cross-references.\n";
+const QUARTO_BIBLIOGRAPHY: &str =
+    "@article{smith2020,\n  title = {A Study},\n  year = {2020},\n}\n";
+
+/// A `.qmd` file opens as Markdown through the shipped `file_types` default,
+/// and Quarto's cross-references (`@fig-…`, `[@tbl-…]`), which Quarto
+/// resolves itself, are neither citation chips nor unresolved-key flags.
+#[gpui::test]
+async fn test_quarto_documents_preview_with_cross_references_left_plain(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[
+            ("Paper.qmd", QUARTO_CROSS_REFERENCES),
+            ("refs.bib", QUARTO_BIBLIOGRAPHY),
+        ],
+        "Paper.qmd",
+    )
+    .await;
+    cx.run_until_parked();
+
+    let language = editor.read_with(cx, |editor, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .and_then(|buffer| buffer.read(cx).language().map(|language| language.name()))
+    });
+    assert_eq!(language, Some(LanguageName::new("Markdown")));
+    assert_eq!(highlighted_texts(&editor, CITATION, cx), vec!["@smith2020"]);
+    let mut unknown = highlighted_texts(&editor, CITATION_UNKNOWN, cx);
+    unknown.sort();
+    assert_eq!(
+        unknown,
+        vec!["@fig", "@nonsense-x"],
+        "only keys that are not cross-references are checked against refs.bib"
+    );
+}
+
+/// The same text in a plain note keeps the citation reading, so a `.bib` key
+/// that happens to look like `sec-2020` still resolves there.
+#[gpui::test]
+async fn test_cross_reference_shaped_keys_stay_citations_outside_quarto(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[
+            ("Note.md", QUARTO_CROSS_REFERENCES),
+            ("refs.bib", QUARTO_BIBLIOGRAPHY),
+        ],
+        "Note.md",
+    )
+    .await;
+    cx.run_until_parked();
+
+    let mut unknown = highlighted_texts(&editor, CITATION_UNKNOWN, cx);
+    unknown.sort();
+    assert_eq!(
+        unknown,
+        vec![
+            "@fig",
+            "@fig-plot",
+            "@nonsense-x",
+            "@sec-intro",
+            "@tbl-a",
+            "@tbl-b"
+        ]
     );
 }
 
