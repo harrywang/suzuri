@@ -7837,3 +7837,170 @@ async fn test_remote_relative_markdown_link_renders_pdf(
             .await
     );
 }
+
+const WIDE_MERMAID_NOTE: &str = indoc::indoc! {"
+    ˇplain line
+
+    ```mermaid
+    flowchart LR
+      A[Alpha alpha alpha] --> B[Bravo bravo bravo] --> C[Charlie charlie charlie] --> D[Delta delta delta] --> E[Echo echo echo]
+    ```
+
+    after
+"};
+
+/// Lets the vendor renderer finish its background Mermaid layout, raster, and
+/// debounced zoom re-raster.
+fn settle_mermaid(cx: &mut EditorTestContext) {
+    for _ in 0..5 {
+        cx.executor().run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+    }
+    cx.executor().run_until_parked();
+}
+
+/// Live preview leaves in-place diagram zoom to the vendor `markdown` crate
+/// (#208): Cmd/Ctrl+scroll over a rendered diagram must reach its handler
+/// ahead of the editor's own scroll listener, and the zoom must survive the
+/// recompute that an edit above the diagram triggers.
+#[gpui::test]
+async fn test_mermaid_zooms_in_place_with_modified_scroll(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(WIDE_MERMAID_NOTE);
+    settle_mermaid(&mut cx);
+    let before = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should render as a block");
+    let scroll_before =
+        cx.update_editor(|editor, window, cx| editor.snapshot(window, cx).scroll_position());
+
+    for _ in 0..5 {
+        cx.cx.simulate_event(gpui::ScrollEvent {
+            position: before.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
+            modifiers: Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+    }
+    settle_mermaid(&mut cx);
+
+    let zoomed = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the zoomed diagram should still render");
+    assert!(
+        zoomed.size.height > before.size.height,
+        "Cmd+scroll should zoom the diagram in: {before:?} -> {zoomed:?}"
+    );
+    let scroll_after =
+        cx.update_editor(|editor, window, cx| editor.snapshot(window, cx).scroll_position());
+    assert_eq!(
+        scroll_before, scroll_after,
+        "the zoom gesture must not also scroll the note"
+    );
+
+    cx.update_editor(|editor, window, cx| editor.handle_input("x", window, cx));
+    settle_mermaid(&mut cx);
+    let after_edit = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should still render after an edit above it");
+    assert_eq!(
+        after_edit.size, zoomed.size,
+        "an edit above the diagram must keep its zoom"
+    );
+}
+
+#[gpui::test]
+async fn test_open_diagram_button_only_on_mermaid_blocks(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(WIDE_MERMAID_NOTE);
+    settle_mermaid(&mut cx);
+    assert!(
+        cx.cx.debug_bounds("mdlp-open-diagram").is_some(),
+        "a rendered diagram should offer to open in its own tab"
+    );
+
+    cx.set_state(indoc::indoc! {"
+        ˇplain line
+
+        ```rust
+        fn main() {}
+        ```
+    "});
+    settle_mermaid(&mut cx);
+    assert!(cx.cx.debug_bounds("mdlp-prose-block").is_some());
+    assert!(
+        cx.cx.debug_bounds("mdlp-open-diagram").is_none(),
+        "an ordinary code block is not a diagram"
+    );
+}
+
+#[test]
+fn test_mermaid_diagram_source() {
+    use crate::diagram_tab::mermaid_diagram_source;
+
+    assert_eq!(
+        mermaid_diagram_source("```mermaid\nflowchart LR\n  A --> B\n```\n").as_deref(),
+        Some("flowchart LR\n  A --> B")
+    );
+    assert_eq!(
+        mermaid_diagram_source("~~~mermaid 150\ngraph TD\n  A\n~~~\n").as_deref(),
+        Some("graph TD\n  A"),
+        "a tilde fence with a scale is still a diagram"
+    );
+    assert_eq!(
+        mermaid_diagram_source("```mermaidish\ngraph TD\n```\n"),
+        None
+    );
+    assert_eq!(mermaid_diagram_source("```rust\nfn main() {}\n```\n"), None);
+    assert_eq!(mermaid_diagram_source("```mermaid\n```\n"), None);
+}
+
+#[gpui::test]
+fn test_diagram_png_is_sharper_than_inline(cx: &mut TestAppContext) {
+    init_test(cx);
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory
+        .path()
+        .join("nested")
+        .join("note diagram at line 3.png");
+    let (theme, svg_renderer) =
+        cx.update(|cx| (crate::diagram_tab::mermaid_theme(cx), cx.svg_renderer()));
+
+    crate::diagram_tab::write_diagram_png("flowchart LR\n  A --> B", &theme, &svg_renderer, &path)
+        .expect("the diagram should render to a PNG");
+
+    let natural = {
+        let svg = mermaid_render::render_to_svg("flowchart LR\n  A --> B", &theme, &svg_renderer)
+            .expect("svg");
+        let tree = svg_renderer.parse_svg(svg.as_bytes()).expect("parse");
+        svg_renderer
+            .render_parsed(&tree, 0.5)
+            .expect("raster")
+            .size(0)
+    };
+    let png = image::open(&path).expect("the file should be a readable PNG");
+    // resvg rounds each raster's size to whole pixels.
+    assert!(
+        (png.width() as i32 - natural.width.0 * 3).abs() <= 3,
+        "expected about 3x the natural width {natural:?}, got {}",
+        png.width()
+    );
+    assert!(
+        png.to_rgba8().pixels().any(|pixel| pixel.0[3] > 0),
+        "the diagram should not be blank"
+    );
+
+    assert!(
+        crate::diagram_tab::write_diagram_png("not a diagram", &theme, &svg_renderer, &path)
+            .is_err(),
+        "an unparseable diagram should report an error rather than write a file"
+    );
+}

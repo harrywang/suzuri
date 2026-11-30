@@ -2228,6 +2228,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     base_directory.clone(),
                     marker.indent_columns,
                     image_cache.clone(),
+                    diagram_tab::mermaid_diagram_source(&source),
                 )
             }
             BlockRenderKind::Table(structure) => {
@@ -3588,9 +3589,51 @@ fn render_markdown_block(
     base_directory: Option<PathBuf>,
     indent_columns: u32,
     image_cache: Entity<RetainAllImageCache>,
+    diagram: Option<SharedString>,
 ) -> RenderBlock {
     Arc::new(move |block_cx| {
         let mut style = block_markdown_style(block_cx.window, block_cx.app);
+        let diagram_button = diagram.clone().map(|diagram| {
+            let editor = editor.clone();
+            let start = range.start;
+            // Below the vendor renderer's copy button, which sits in the code
+            // block's top-right corner beside its zoom readout.
+            div()
+                .absolute()
+                .top(gpui::px(36.))
+                .right_1()
+                .debug_selector(|| "mdlp-open-diagram".into())
+                // The block reveals its source on mouse down; a click on the
+                // button must not tear the block down first.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    IconButton::new("mdlp-open-diagram", IconName::Maximize)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .style(ButtonStyle::Filled)
+                        .visible_on_hover("mdlp-diagram")
+                        .tooltip(ui::Tooltip::text("Open Diagram in New Tab"))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let Some(line) = editor
+                                .read_with(cx, |editor, cx| {
+                                    let snapshot = editor.buffer().read(cx).snapshot(cx);
+                                    start.to_point(&snapshot).row + 1
+                                })
+                                .log_err()
+                            else {
+                                return;
+                            };
+                            diagram_tab::open_diagram_in_tab(
+                                &editor,
+                                diagram.clone(),
+                                line,
+                                window,
+                                cx,
+                            );
+                        }),
+                )
+        });
         let editor = editor.clone();
         let start = range.start;
         let range = range.clone();
@@ -3673,6 +3716,9 @@ fn render_markdown_block(
                         )
                     }),
             )
+            .when_some(diagram_button, |block, button| {
+                block.relative().group("mdlp-diagram").child(button)
+            })
             .into_any_element()
     })
 }
@@ -10360,6 +10406,8 @@ fn heading_level(node: tree_sitter::Node) -> u32 {
     }
     6
 }
+
+mod diagram_tab;
 
 #[cfg(test)]
 mod tests;
