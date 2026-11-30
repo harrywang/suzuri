@@ -4614,7 +4614,8 @@ async fn test_bare_in_text_citations_chip_and_flag_like_bracketed(cx: &mut TestA
 }
 
 const QUARTO_CROSS_REFERENCES: &str = "See @fig-plot and [@tbl-a; @tbl-b], as @sec-intro and \
-     [@smith2020] show, while @fig- and @nonsense-x are not cross-references.\n";
+     [@smith2020] show. @Fig-plot opens a sentence, while @fig- and @nonsense-x are not \
+     cross-references.\n";
 const QUARTO_BIBLIOGRAPHY: &str =
     "@article{smith2020,\n  title = {A Study},\n  year = {2020},\n}\n";
 
@@ -4672,6 +4673,7 @@ async fn test_cross_reference_shaped_keys_stay_citations_outside_quarto(cx: &mut
     assert_eq!(
         unknown,
         vec![
+            "@Fig-plot",
             "@fig",
             "@fig-plot",
             "@nonsense-x",

@@ -8311,8 +8311,11 @@ fn is_quarto_cross_reference(key: &str) -> bool {
         "fig", "tbl", "lst", "sec", "eq", "tip", "nte", "wrn", "imp", "cau", "thm", "lem", "cor",
         "prp", "cnj", "def", "exm", "exr", "sol", "rem", "alg",
     ];
-    key.split_once('-')
-        .is_some_and(|(prefix, rest)| !rest.is_empty() && PREFIXES.contains(&prefix))
+    // Quarto capitalizes the label for a reference that opens a sentence:
+    // `@Fig-plot` renders as "Figure 1".
+    key.split_once('-').is_some_and(|(prefix, rest)| {
+        !rest.is_empty() && PREFIXES.contains(&prefix.to_ascii_lowercase().as_str())
+    })
 }
 
 /// Extensions live preview treats as images. Shared by the `![[embed]]`
