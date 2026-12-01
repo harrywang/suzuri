@@ -1133,6 +1133,7 @@ enum BlockRenderKind {
         kind: CalloutKind,
         title: String,
         collapse: Option<bool>,
+        syntax: CalloutSyntax,
     },
     /// A `References` (or `Bibliography`) heading, rendered together with the
     /// reference-list entries for every work the note cites, formatted in
@@ -1161,7 +1162,19 @@ enum BlockRenderKind {
 /// An unrecognized type deliberately renders as `Note` rather than falling
 /// back to a plain quote: a vault full of `[!recipe]` callouts should still
 /// read as callouts.
-#[derive(Clone, Copy, PartialEq)]
+/// How a callout is written, which decides how its body is cut out of its
+/// source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CalloutSyntax {
+    /// Obsidian's `> [!type] Title` block quote.
+    Quote,
+    /// Quarto's fenced div, `::: {.callout-type}` … `:::`. Quarto takes the
+    /// title from a leading heading in the body when no `title=` is given,
+    /// and that heading then leaves the body.
+    QuartoDiv { title_from_heading: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum CalloutKind {
     Note,
     Abstract,
@@ -1190,6 +1203,17 @@ impl CalloutKind {
             "example" => Self::Example,
             "quote" | "cite" => Self::Quote,
             _ => Self::Note,
+        }
+    }
+
+    /// Quarto's five callout types. They share names with Obsidian's but
+    /// not looks: Quarto draws `important` red, where Obsidian treats it as
+    /// a tip, and `caution` orange like a warning.
+    fn from_quarto_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "important" => Self::Danger,
+            "caution" => Self::Warning,
+            other => Self::from_name(other),
         }
     }
 
@@ -2386,11 +2410,17 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 kind,
                 title,
                 collapse,
+                syntax,
             } => {
                 // Like a table cell, the body renders through the markdown
                 // crate, which has no wikilink syntax — so `[[Note]]` would
                 // otherwise reach the screen with its brackets on.
-                let body_source = callout_body(&source);
+                let body_source = match syntax {
+                    CalloutSyntax::Quote => callout_body(&source),
+                    CalloutSyntax::QuartoDiv { title_from_heading } => {
+                        quarto_callout_body(&source, *title_from_heading)
+                    }
+                };
                 let body_source = wikilink_display_text(&body_source).into_owned();
                 let body = (!collapsed && !body_source.trim().is_empty()).then(|| {
                     cx.new(|cx| {
@@ -8629,6 +8659,12 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
     extraction.scan_footnotes();
     extraction.scan_highlights();
     extraction.scan_tags();
+    // Pandoc syntax that plain notes never meant: a `:::` or `{#id}` in a
+    // `.md` note stays text, as it always has.
+    if extraction.quarto {
+        extraction.scan_quarto_callouts();
+        extraction.scan_quarto_attributes();
+    }
     let soft_breaks = extraction.soft_breaks();
 
     let Extraction {
@@ -9291,6 +9327,7 @@ impl Extraction<'_> {
                                 kind,
                                 title,
                                 collapse,
+                                syntax: CalloutSyntax::Quote,
                             },
                             // The same row count a plain block quote uses.
                             // A card looks taller than its source — padding,
@@ -9991,6 +10028,123 @@ impl Extraction<'_> {
     /// A heading can never be mistaken for a tag: `walk_block_layer` claims
     /// `atx_heading` without descending into it, so a heading's text never
     /// becomes a prose region in the first place.
+    /// Quarto's fenced-div callouts. The grammar has no fenced divs and reads
+    /// the fences as paragraph text, so the callout's block claims their
+    /// rows itself; as the outermost block it absorbs whatever the grammar
+    /// found inside, the way an Obsidian callout absorbs its quote.
+    fn scan_quarto_callouts(&mut self) {
+        let source = self.text;
+        let lines: Vec<&str> = source.split('\n').collect();
+        let mut first_row = 0;
+        if lines.first().map(|line| line.trim_end()) == Some("---")
+            && let Some(end) = lines
+                .iter()
+                .skip(1)
+                .position(|line| matches!(line.trim_end(), "---" | "..."))
+        {
+            first_row = end + 2;
+        }
+        let mut code_fence: Option<(char, usize)> = None;
+        let mut open_divs: Vec<(usize, Option<QuartoCallout>)> = Vec::new();
+        for (row, line) in lines.iter().enumerate().skip(first_row) {
+            let trimmed = line.trim_start();
+            let fence_run = |fence: char| trimmed.len() - trimmed.trim_start_matches(fence).len();
+            if let Some((fence, length)) = code_fence {
+                let run = fence_run(fence);
+                if run >= length && trimmed[run..].trim().is_empty() {
+                    code_fence = None;
+                }
+                continue;
+            }
+            if let Some(fence) = trimmed
+                .chars()
+                .next()
+                .filter(|first| matches!(first, '`' | '~'))
+                && fence_run(fence) >= 3
+            {
+                code_fence = Some((fence, fence_run(fence)));
+                continue;
+            }
+            if is_quarto_div_closer(line) {
+                if let Some((open_row, Some(callout))) = open_divs.pop() {
+                    let body = lines.get(open_row + 1..row).unwrap_or_default();
+                    self.push_quarto_callout(open_row, row, callout, body);
+                }
+                continue;
+            }
+            if let Some(div) = parse_quarto_div_opener(line) {
+                open_divs.push((row, div));
+            }
+        }
+    }
+
+    fn push_quarto_callout(
+        &mut self,
+        open_row: usize,
+        close_row: usize,
+        callout: QuartoCallout,
+        body: &[&str],
+    ) {
+        let (title, title_from_heading) = match callout.title {
+            Some(title) => (title, false),
+            None => match quarto_heading_title(body.iter().copied()) {
+                Some(title) => (title, true),
+                None => {
+                    let mut name = callout.name.chars();
+                    let title = name
+                        .next()
+                        .map(|first| first.to_uppercase().chain(name).collect())
+                        .unwrap_or_default();
+                    (title, false)
+                }
+            },
+        };
+        let (Ok(open_row), Ok(close_row)) = (u32::try_from(open_row), u32::try_from(close_row))
+        else {
+            return;
+        };
+        self.push_block_rows(
+            open_row,
+            close_row,
+            close_row - open_row + 1,
+            BlockRenderKind::Callout {
+                kind: callout.kind,
+                title,
+                collapse: callout.collapse,
+                syntax: CalloutSyntax::QuartoDiv { title_from_heading },
+            },
+        );
+    }
+
+    /// Hides Quarto's attribute blocks (`{#sec-intro}`), each revealed when
+    /// the selection touches it, like the other syntax live preview hides.
+    fn scan_quarto_attributes(&mut self) {
+        let source = self.text;
+        let regions: Vec<Range<usize>> = self
+            .prose_regions
+            .iter()
+            .chain(&self.heading_regions)
+            .cloned()
+            .collect();
+        for region in regions {
+            let Some(text) = source.get(region.clone()) else {
+                continue;
+            };
+            for span in quarto_attribute_spans(text) {
+                let range = region.start + span.start..region.start + span.end;
+                if self
+                    .code_spans
+                    .iter()
+                    .chain(&self.bracket_math)
+                    .any(|other| other.start < range.end && range.start < other.end)
+                {
+                    continue;
+                }
+                self.hide(range.clone(), range);
+            }
+        }
+    }
+
     fn scan_tags(&mut self) {
         let regions = std::mem::take(&mut self.prose_regions);
         for region in &regions {
@@ -10208,6 +10362,189 @@ fn callout_body(source: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A Quarto callout's opening fence, read from its attributes.
+#[derive(Debug, PartialEq)]
+struct QuartoCallout {
+    kind: CalloutKind,
+    /// The `callout-` type as written, which is also its default title.
+    name: String,
+    title: Option<String>,
+    collapse: Option<bool>,
+}
+
+/// Reads a Pandoc fenced div's opening line: `::: {.callout-note
+/// title="…"}`, or the bare-class shorthand `::: callout-note`. `None` when
+/// the line opens no div; `Some(None)` for a div that is not a callout,
+/// which still has to be tracked so its closing fence pairs correctly.
+fn parse_quarto_div_opener(line: &str) -> Option<Option<QuartoCallout>> {
+    let line = line.trim_end();
+    let colons = line.len() - line.trim_start_matches(':').len();
+    if colons < 3 {
+        return None;
+    }
+    let rest = line[colons..].trim().trim_end_matches(':').trim_end();
+    if rest.is_empty() {
+        return None;
+    }
+    let attributes = match rest
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        Some(inner) => quarto_attribute_tokens(inner),
+        None if !rest.contains(char::is_whitespace) => vec![format!(".{rest}")],
+        None => return None,
+    };
+    let mut name = None;
+    let mut title = None;
+    let mut collapse = None;
+    for token in &attributes {
+        if let Some(class) = token.strip_prefix('.') {
+            if let Some(kind) = class.strip_prefix("callout-")
+                && !kind.is_empty()
+            {
+                name = Some(kind.to_string());
+            }
+        } else if let Some((key, value)) = token.split_once('=') {
+            let value = value.trim_matches(['"', '\'']);
+            match key {
+                "title" => title = Some(value.to_string()),
+                "collapse" => collapse = Some(value == "true"),
+                _ => {}
+            }
+        }
+    }
+    Some(name.map(|name| QuartoCallout {
+        kind: CalloutKind::from_quarto_name(&name),
+        name,
+        title,
+        collapse,
+    }))
+}
+
+/// Splits a Pandoc attribute block's inside on whitespace, keeping quoted
+/// values (`title="Two words"`) whole.
+fn quarto_attribute_tokens(inner: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    for character in inner.chars() {
+        match quote {
+            Some(open) if character == open => {
+                quote = None;
+                current.push(character);
+            }
+            Some(_) => current.push(character),
+            None if character == '"' || character == '\'' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            None if character.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_quarto_div_closer(line: &str) -> bool {
+    let line = line.trim();
+    line.len() >= 3 && line.chars().all(|character| character == ':')
+}
+
+/// The title Quarto would show for a callout with no `title=`: the text of a
+/// heading that opens its body.
+fn quarto_heading_title<'a>(body_lines: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let first = body_lines
+        .into_iter()
+        .find(|line| !line.trim().is_empty())?
+        .trim_start();
+    first
+        .starts_with('#')
+        .then(|| plain_heading_text(first))
+        .filter(|title| !title.is_empty())
+}
+
+/// A Quarto callout's body: the lines between its fences, without the
+/// heading Quarto lifted into the title. Lines after the closing fence pass
+/// through, which carries the reference definitions `apply_decorations`
+/// appends.
+fn quarto_callout_body(source: &str, title_from_heading: bool) -> String {
+    let mut lines: Vec<&str> = source.lines().skip(1).collect();
+    if let Some(closer) = lines.iter().rposition(|line| is_quarto_div_closer(line)) {
+        lines.remove(closer);
+    }
+    if title_from_heading
+        && let Some(heading) = lines.iter().position(|line| !line.trim().is_empty())
+    {
+        lines.remove(heading);
+    }
+    lines.join("\n")
+}
+
+/// Pandoc attribute blocks a Quarto document attaches to what precedes them
+/// — `{#sec-intro}` after a heading, `{#tbl-ratios}` after a table caption,
+/// `{width=50%}` after an image, `{.smallcaps}` after a bracketed span — as
+/// byte ranges in `text`, including any spaces that set a trailing one off.
+/// An attribute block either sits right after a `)` or `]`, or ends its
+/// line; braces anywhere else (LaTeX, prose) are left alone.
+fn quarto_attribute_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    for (open, _) in text.match_indices('{') {
+        let after = &text[open + 1..];
+        let opens_attributes = match after.chars().next() {
+            Some('#') | Some('.') => after
+                .chars()
+                .nth(1)
+                .is_some_and(|character| character.is_alphabetic() || character == '_'),
+            Some(character) if character.is_alphabetic() => {
+                let key_length = after
+                    .find(|character: char| {
+                        !(character.is_alphanumeric() || character == '-' || character == '_')
+                    })
+                    .unwrap_or(after.len());
+                after[key_length..].starts_with('=')
+            }
+            _ => false,
+        };
+        if !opens_attributes {
+            continue;
+        }
+        let Some(close_offset) = after.find(['}', '{', '\n']) else {
+            continue;
+        };
+        if !after[close_offset..].starts_with('}') {
+            continue;
+        }
+        let close = open + 1 + close_offset;
+        // A div fence's attributes are the fence itself; hidden, a
+        // `::: {.column-margin}` would read as a closing `:::`.
+        let line_start = text[..open].rfind('\n').map_or(0, |newline| newline + 1);
+        if text[line_start..].trim_start().starts_with(":::") {
+            continue;
+        }
+        let before = text[..open].chars().last();
+        match before {
+            Some(')') | Some(']') => spans.push(open..close + 1),
+            None | Some(' ') | Some('\t') => {
+                let rest_of_line = text[close + 1..].split('\n').next().unwrap_or("");
+                if !rest_of_line.trim().is_empty() {
+                    continue;
+                }
+                let start = text[..open].trim_end_matches([' ', '\t']).len();
+                spans.push(start..close + 1);
+            }
+            _ => {}
+        }
+    }
+    spans
 }
 
 /// Flips a callout between expanded and collapsed, recording the choice on
