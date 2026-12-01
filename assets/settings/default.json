@@ -2491,7 +2491,8 @@
       "**/{zed,Zed}/{settings,keymap,tasks,debug}.json",
       "tsconfig*.json",
     ],
-    "Markdown": [".rules", ".cursorrules", ".windsurfrules", ".clinerules"],
+    // SUZURI: `qmd` opens Quarto documents with live preview (#201).
+    "Markdown": [".rules", ".cursorrules", ".windsurfrules", ".clinerules", "qmd"],
     "Env": [".env.*"],
   },
   // Settings for which version of Node.js and NPM to use when installing

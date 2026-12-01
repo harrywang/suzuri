@@ -1,5 +1,5 @@
-//! Live typeset preview: write Typst or LaTeX in one pane and watch the
-//! compiled PDF in another. HTML opens in the system browser instead —
+//! Live typeset preview: write Typst, LaTeX or Quarto in one pane and watch
+//! the compiled PDF in another. HTML opens in the system browser instead —
 //! GPUI has no webview, and a real browser beats any approximation.
 //!
 //! `typeset_preview::OpenLivePreview` compiles the active buffer's file and
@@ -17,6 +17,14 @@
 //! The engine is a setting because conference templates pin one: AAAI and
 //! many IEEE styles call `\RequirePDFTeX` and refuse to build under XeTeX,
 //! so no single default can serve every document.
+//!
+//! A Quarto document renders with `quarto render`, which runs its Python or R
+//! chunks — on every save, as Quarto's own `quarto preview` does. Quarto
+//! bundles Pandoc and Typst, so a document that declares no PDF format renders
+//! through Typst and needs nothing else; one that declares `format: pdf` goes
+//! through LaTeX, and is handed the managed TeX Live when there is no system
+//! one. Like the other compilers, a missing Quarto is offered, never fetched
+//! unannounced.
 //!
 //! Compile errors surface as a workspace toast holding the compiler's message.
 
@@ -75,8 +83,8 @@ impl settings::Settings for TypesetPreviewSettings {
 actions!(
     typeset_preview,
     [
-        /// Previews the current file: Typst and LaTeX compile to a PDF in a
-        /// split and recompile on every save; HTML opens in the browser.
+        /// Previews the current file: Typst, LaTeX and Quarto compile to a PDF
+        /// in a split and recompile on every save; HTML opens in the browser.
         OpenLivePreview
     ]
 );
@@ -88,6 +96,10 @@ struct LiveCompileToast;
 struct LiveCompileRegistry {
     enabled: HashSet<PathBuf>,
     in_flight: HashSet<PathBuf>,
+    /// Saved while their compile was running, so compiled once more when it
+    /// finishes. Without this the last edit before a long render (a Quarto
+    /// document running its chunks) never reaches the PDF.
+    saved_during_compile: HashSet<PathBuf>,
 }
 
 impl Global for LiveCompileRegistry {}
@@ -96,6 +108,7 @@ impl Global for LiveCompileRegistry {}
 enum Typesetter {
     Typst,
     Latex,
+    Quarto,
     /// GPUI has no webview, so HTML opens in the system browser rather than
     /// being rendered in a pane — a real browser beats any approximation.
     Html,
@@ -110,6 +123,7 @@ fn typesetter_for(path: &Path) -> Option<Typesetter> {
     {
         Some("typ") => Some(Typesetter::Typst),
         Some("tex") | Some("latex") => Some(Typesetter::Latex),
+        Some("qmd") => Some(Typesetter::Quarto),
         Some("html") | Some("htm") => Some(Typesetter::Html),
         _ => None,
     }
@@ -159,7 +173,7 @@ fn editor_file_path(editor: &Editor, cx: &App) -> Option<PathBuf> {
 pub fn preview_label(path: &Path) -> Option<&'static str> {
     match typesetter_for(path)? {
         Typesetter::Html => Some("Open in Browser"),
-        Typesetter::Typst | Typesetter::Latex => Some("Open Live PDF Preview"),
+        Typesetter::Typst | Typesetter::Latex | Typesetter::Quarto => Some("Open Live PDF Preview"),
     }
 }
 
@@ -200,7 +214,7 @@ pub fn open_live_preview_for_editor(
         None => {
             show_toast(
                 workspace,
-                "Live preview works on Typst (.typ), LaTeX (.tex), and HTML files.",
+                "Live preview works on Typst (.typ), LaTeX (.tex), Quarto (.qmd), and HTML files.",
                 cx,
             );
             return;
@@ -251,7 +265,6 @@ fn begin_preview(
         .enabled
         .insert(path.clone());
 
-    let output = path.with_extension("pdf");
     let engine = TypesetPreviewSettings::get_global(cx).latex_engine.clone();
     // Downloading a toolchain takes far longer than a compile, so saying
     // "Compiling…" through it reads as a hang.
@@ -261,14 +274,14 @@ fn begin_preview(
             &format!("Installing {what}. This runs once and may take a minute…"),
             cx,
         ),
-        None => show_toast(workspace, "Compiling…", cx),
+        None => show_toast(workspace, compiling_message(&path), cx),
     }
     let http = Downloader::new(cx);
     let task = cx.background_spawn(async move { compile_document(&path, http, engine).await });
     cx.spawn_in(window, async move |workspace, cx| {
         let result = task.await;
         match result {
-            Ok(()) => {
+            Ok(output) => {
                 workspace
                     .update_in(cx, |workspace, window, cx| {
                         dismiss_toast(workspace, cx);
@@ -331,18 +344,29 @@ fn open_pdf_in_split(
         .detach_and_log_err(cx);
 }
 
-fn compile(path: PathBuf, workspace: Option<Entity<Workspace>>, cx: &mut Context<Editor>) {
+fn compile(path: PathBuf, workspace: Option<Entity<Workspace>>, cx: &mut App) {
     {
         let registry = cx.global_mut::<LiveCompileRegistry>();
         if registry.in_flight.contains(&path) {
+            registry.saved_during_compile.insert(path);
             return;
         }
         registry.in_flight.insert(path.clone());
     }
 
+    // A render that runs code can take long enough to look like nothing
+    // happened; a compile of the other formats finishes before a toast reads.
+    if typesetter_for(&path) == Some(Typesetter::Quarto)
+        && let Some(workspace) = &workspace
+    {
+        workspace.update(cx, |workspace, cx| {
+            show_toast(workspace, compiling_message(&path), cx)
+        });
+    }
+
     let http = Downloader::new(cx);
     let engine = TypesetPreviewSettings::get_global(cx).latex_engine.clone();
-    cx.spawn(async move |_, cx| {
+    cx.spawn(async move |cx| {
         let result = cx
             .background_spawn({
                 let path = path.clone();
@@ -350,19 +374,29 @@ fn compile(path: PathBuf, workspace: Option<Entity<Workspace>>, cx: &mut Context
             })
             .await;
         cx.update(|cx| {
-            cx.global_mut::<LiveCompileRegistry>()
-                .in_flight
-                .remove(&path);
-            if let Some(workspace) = workspace {
+            let registry = cx.global_mut::<LiveCompileRegistry>();
+            registry.in_flight.remove(&path);
+            let compile_again = registry.saved_during_compile.remove(&path);
+            if let Some(workspace) = &workspace {
                 workspace.update(cx, |workspace, cx| match &result {
-                    Ok(()) => dismiss_toast(workspace, cx),
+                    Ok(_) => dismiss_toast(workspace, cx),
                     Err(error) => show_toast(workspace, &format!("{error:#}"), cx),
                 });
+            }
+            if compile_again {
+                compile(path, workspace, cx);
             }
         });
         result.log_err();
     })
     .detach();
+}
+
+fn compiling_message(path: &Path) -> &'static str {
+    match typesetter_for(path) {
+        Some(Typesetter::Quarto) => "Rendering with Quarto…",
+        _ => "Compiling…",
+    }
 }
 
 struct CompileCommand {
@@ -393,6 +427,20 @@ const TYPST_REPOSITORY: &str = "typst/typst";
 /// so pinning a tag keeps provisioning reproducible.
 const TINYTEX_TAG: &str = "v2026.08";
 const TINYTEX_REPOSITORY: &str = "rstudio/tinytex-releases";
+const QUARTO_VERSION: &str = "1.11.9";
+const QUARTO_REPOSITORY: &str = "quarto-dev/quarto-cli";
+/// What the offer to install Quarto says, sized from the release's assets.
+const QUARTO_DOWNLOAD: &str = if cfg!(target_os = "macos") {
+    "the Quarto CLI (~225 MB)"
+} else {
+    "the Quarto CLI (~135 MB)"
+};
+const QUARTO_AND_LATEX_DOWNLOAD: &str = if cfg!(target_os = "macos") {
+    "the Quarto CLI (~225 MB) and a LaTeX toolchain (TeX Live, ~67 MB)"
+} else {
+    "the Quarto CLI (~135 MB) and a LaTeX toolchain (TeX Live, ~67 MB)"
+};
+const LATEX_DOWNLOAD: &str = "a LaTeX toolchain (TeX Live, ~67 MB)";
 
 fn compilers_dir() -> PathBuf {
     paths::data_dir().join("typeset_compilers")
@@ -434,6 +482,207 @@ fn tinytex_installed() -> Option<PathBuf> {
     bin.join(exe("pdftex")).exists().then_some(bin)
 }
 
+/// The Quarto release asset for this platform, how to unpack it, and where
+/// its `quarto` binary sits inside. The macOS and Windows archives start at
+/// the installation root; the Linux ones wrap it in a versioned directory.
+fn quarto_asset() -> Result<(String, github_releases::AssetKind, PathBuf)> {
+    use github_releases::AssetKind;
+    use std::env::consts::{ARCH, OS};
+    let version = QUARTO_VERSION;
+    let linux_binary = || PathBuf::from(format!("quarto-{version}/bin/quarto"));
+    Ok(match (OS, ARCH) {
+        ("macos", _) => (
+            format!("quarto-{version}-macos.tar.gz"),
+            AssetKind::TarGz,
+            PathBuf::from("bin/quarto"),
+        ),
+        ("linux", "x86_64") => (
+            format!("quarto-{version}-linux-amd64.tar.gz"),
+            AssetKind::TarGz,
+            linux_binary(),
+        ),
+        ("linux", "aarch64") => (
+            format!("quarto-{version}-linux-arm64.tar.gz"),
+            AssetKind::TarGz,
+            linux_binary(),
+        ),
+        ("windows", _) => (
+            format!("quarto-{version}-win.zip"),
+            AssetKind::Zip,
+            PathBuf::from("bin/quarto.exe"),
+        ),
+        (os, arch) => bail!("no prebuilt Quarto for {os} on {arch}"),
+    })
+}
+
+fn quarto_dir() -> PathBuf {
+    compilers_dir().join(format!("quarto-{QUARTO_VERSION}"))
+}
+
+fn provisioned_quarto() -> Result<PathBuf> {
+    let (_, _, binary) = quarto_asset()?;
+    Ok(quarto_dir().join(binary))
+}
+
+async fn ensure_quarto(http: Downloader) -> Result<PathBuf> {
+    let binary = provisioned_quarto()?;
+    if binary.exists() {
+        return Ok(binary);
+    }
+    let (asset_name, kind, _) = quarto_asset()?;
+    download_release_archive(
+        &http,
+        QUARTO_REPOSITORY,
+        &format!("v{QUARTO_VERSION}"),
+        &asset_name,
+        &quarto_dir(),
+        kind,
+    )
+    .await?;
+    anyhow::ensure!(
+        binary.exists(),
+        "downloaded Quarto archive did not contain {binary:?}"
+    );
+    Ok(binary)
+}
+
+/// Which of Quarto's PDF routes a document takes. Quarto's own default is
+/// HTML, which this preview cannot show, so a document that names neither
+/// PDF format is rendered through Typst, which Quarto bundles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum QuartoPdf {
+    Latex,
+    Typst,
+}
+
+impl QuartoPdf {
+    fn to_argument(self) -> &'static str {
+        match self {
+            Self::Latex => "pdf",
+            Self::Typst => "typst",
+        }
+    }
+}
+
+/// Reads the `format:` of a document's front matter, in either of its
+/// shapes: `format: pdf`, or a `format:` map whose keys are the formats
+/// (`pdf:`, `typst:`, …). The first PDF format named wins.
+fn quarto_pdf_format(source: &str) -> QuartoPdf {
+    let mut lines = source.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return QuartoPdf::Typst;
+    }
+    let mut in_format = false;
+    // The indentation of the format map's own keys. Deeper lines are a
+    // format's options (`pdf-engine:` under `html:`), not formats.
+    let mut format_indent = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            in_format = false;
+            if let Some(value) = trimmed.strip_prefix("format:") {
+                let value = value.trim().trim_matches(['"', '\'']);
+                if value.is_empty() {
+                    in_format = true;
+                    format_indent = None;
+                    continue;
+                }
+                if let Some(format) = pdf_format_named(value) {
+                    return format;
+                }
+            }
+            continue;
+        }
+        if !in_format || *format_indent.get_or_insert(indent) != indent {
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once(':')
+            && let Some(format) = pdf_format_named(key.trim().trim_matches(['"', '\'']))
+        {
+            return format;
+        }
+    }
+    QuartoPdf::Typst
+}
+
+/// `pdf` and `typst`, including Quarto's format variants (`pdf+raw_tex`) and
+/// the `acm-pdf`-style names of journal format extensions.
+fn pdf_format_named(name: &str) -> Option<QuartoPdf> {
+    let base = name.split(['+', '-']).collect::<Vec<_>>();
+    if base.contains(&"typst") {
+        Some(QuartoPdf::Typst)
+    } else if base.contains(&"pdf") {
+        Some(QuartoPdf::Latex)
+    } else {
+        None
+    }
+}
+
+fn latex_on_path() -> bool {
+    ["lualatex", "xelatex", "pdflatex"]
+        .iter()
+        .any(|program| which::which(program).is_ok())
+}
+
+/// Where Quarto wrote the document, read from the `Output created:` line it
+/// prints. In a project with an `output-dir` that is not beside the source.
+fn quarto_output_path(output: &str, working_directory: &Path) -> Option<PathBuf> {
+    let output = strip_ansi(output);
+    let created = output
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("Output created:"))?
+        .trim();
+    (!created.is_empty()).then(|| working_directory.join(created))
+}
+
+/// Quarto prints its reason last, just above a closing `WARN: Error
+/// encountered when rendering files`, after pages of progress; that tail is
+/// what belongs in a toast.
+fn quarto_failure_message(output: &str) -> String {
+    let output = strip_ansi(output);
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !line.starts_with("WARN: Error encountered"))
+        .collect();
+    let tail = lines[lines.len().saturating_sub(6)..].join("\n");
+    if tail.is_empty() {
+        return "Quarto reported no output".to_string();
+    }
+    let characters: Vec<char> = tail.chars().collect();
+    characters[characters.len().saturating_sub(600)..]
+        .iter()
+        .collect()
+}
+
+/// Quarto colors its output even when it is not writing to a terminal.
+fn strip_ansi(text: &str) -> String {
+    let mut stripped = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' && characters.peek() == Some(&'[') {
+            characters.next();
+            for code in characters.by_ref() {
+                if code.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            stripped.push(character);
+        }
+    }
+    stripped
+}
+
 fn target_triple() -> Result<(&'static str, &'static str)> {
     use std::env::consts::{ARCH, OS};
     Ok(match (OS, ARCH) {
@@ -471,7 +720,21 @@ fn pending_download(path: &Path, engine: &LatexEngine) -> Option<&'static str> {
                 LatexEngine::Xelatex => "xelatex",
             };
             (which::which(program).is_err() && tinytex_installed().is_none())
-                .then_some("a LaTeX toolchain (TeX Live, ~67 MB)")
+                .then_some(LATEX_DOWNLOAD)
+        }
+        Typesetter::Quarto => {
+            let needs_quarto =
+                which::which("quarto").is_err() && !provisioned_quarto().ok()?.exists();
+            let needs_latex = quarto_pdf_format(&std::fs::read_to_string(path).unwrap_or_default())
+                == QuartoPdf::Latex
+                && !latex_on_path()
+                && tinytex_installed().is_none();
+            match (needs_quarto, needs_latex) {
+                (true, true) => Some(QUARTO_AND_LATEX_DOWNLOAD),
+                (true, false) => Some(QUARTO_DOWNLOAD),
+                (false, true) => Some(LATEX_DOWNLOAD),
+                (false, false) => None,
+            }
         }
         // Browsers are never downloaded on the user's behalf.
         Typesetter::Html => None,
@@ -564,6 +827,37 @@ async fn compile_command(
                 artifact: None,
                 path_prepend: Some(bin.clone()),
                 managed_texlive: Some(bin),
+            })
+        }
+        Typesetter::Quarto => {
+            let program = match which::which("quarto") {
+                Ok(program) => program,
+                Err(_) => ensure_quarto(http.clone()).await?,
+            };
+            let source = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let format = quarto_pdf_format(&source);
+            // Quarto looks for TeX on PATH; the managed TeX Live is offered
+            // alongside Quarto when there is none. It installs missing
+            // packages itself, so `managed_texlive` stays unset: the package
+            // resolver reads TeX's own logs, which Quarto does not pass on.
+            let path_prepend = if format == QuartoPdf::Latex && !latex_on_path() {
+                Some(ensure_tinytex(http).await?)
+            } else {
+                None
+            };
+            Ok(CompileCommand {
+                program,
+                arguments: vec![
+                    "render".into(),
+                    file,
+                    "--to".into(),
+                    format.to_argument().into(),
+                ],
+                working_directory,
+                artifact: None,
+                path_prepend,
+                managed_texlive: None,
             })
         }
         // HTML never reaches here: `open_live_preview_for_editor` hands it
@@ -887,10 +1181,20 @@ async fn run_once(command: &CompileCommand) -> Result<CompileRun> {
 /// resolves every file the previous run named, so this is generous.
 const MAX_RESOLVE_ROUNDS: usize = 12;
 
-async fn compile_document(path: &Path, http: Downloader, engine: LatexEngine) -> Result<()> {
+/// Compiles `path` and returns where the PDF was written.
+async fn compile_document(path: &Path, http: Downloader, engine: LatexEngine) -> Result<PathBuf> {
     let command = compile_command(path, http, engine).await?;
     if let Some(artifact) = command.artifact.clone() {
-        return run_until_artifact(command, artifact);
+        run_until_artifact(command, artifact.clone())?;
+        return Ok(artifact);
+    }
+    if typesetter_for(path) == Some(Typesetter::Quarto) {
+        let run = run_once(&command).await?;
+        if !run.success {
+            bail!("{}", quarto_failure_message(&run.output));
+        }
+        return Ok(quarto_output_path(&run.output, &command.working_directory)
+            .unwrap_or_else(|| path.with_extension("pdf")));
     }
     // Only a TeX Live that Suzuri installed may be modified. A system one is
     // the user's, and installing into it would generally need root anyway.
@@ -915,7 +1219,7 @@ async fn compile_document(path: &Path, http: Downloader, engine: LatexEngine) ->
         run = run_once(&command).await?;
     }
     if run.success {
-        Ok(())
+        Ok(path.with_extension("pdf"))
     } else {
         bail!("{}", run.message())
     }
@@ -1430,6 +1734,96 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn quarto_documents_preview_as_pdf() {
+        assert!(typesetter_for(Path::new("paper.qmd")) == Some(Typesetter::Quarto));
+        assert_eq!(
+            preview_label(Path::new("paper.qmd")),
+            Some("Open Live PDF Preview")
+        );
+        assert_eq!(
+            compiling_message(Path::new("paper.qmd")),
+            "Rendering with Quarto…"
+        );
+        assert_eq!(compiling_message(Path::new("paper.typ")), "Compiling…");
+    }
+
+    #[test]
+    fn quarto_renders_through_latex_only_when_the_document_asks() {
+        let typst = QuartoPdf::Typst;
+        let latex = QuartoPdf::Latex;
+        // No front matter, or one without a format: Quarto would make HTML,
+        // which a PDF pane cannot show, so Typst stands in.
+        assert_eq!(quarto_pdf_format("Hello.\n"), typst);
+        assert_eq!(quarto_pdf_format("---\ntitle: A\n---\nHello.\n"), typst);
+        assert_eq!(quarto_pdf_format("---\nformat: html\n---\n"), typst);
+        assert_eq!(quarto_pdf_format("---\nformat: pdf\n---\n"), latex);
+        assert_eq!(quarto_pdf_format("---\nformat: \"typst\"\n---\n"), typst);
+        assert_eq!(quarto_pdf_format("---\nformat: acm-pdf\n---\n"), latex);
+        assert_eq!(
+            quarto_pdf_format("---\nformat:\n  html:\n    toc: true\n  pdf:\n    toc: true\n---\n"),
+            latex,
+            "the first PDF format in a format map"
+        );
+        assert_eq!(
+            quarto_pdf_format("---\nformat:\n  html:\n    pdf-engine: xelatex\n---\n"),
+            typst,
+            "an option nested under a format is not a format"
+        );
+        assert_eq!(
+            quarto_pdf_format("---\nformat:\n  typst: default\n  pdf: default\n---\n"),
+            typst
+        );
+        assert_eq!(
+            quarto_pdf_format("---\ntitle: A\n---\n\nformat: pdf\n"),
+            typst,
+            "only the front matter counts"
+        );
+    }
+
+    #[test]
+    fn quarto_output_is_where_quarto_says() {
+        let directory = Path::new("/project/sub");
+        // Captured from Quarto 1.11.9 rendering a file in a project whose
+        // `_quarto.yml` sets `output-dir: _out`.
+        let output = "  title: In project\n  \n[typst]: Compiling doc.typ to doc.pdf...DONE\n\nOutput created: ../_out/sub/doc.pdf\n\n";
+        assert_eq!(
+            quarto_output_path(output, directory),
+            Some(directory.join("../_out/sub/doc.pdf"))
+        );
+        assert_eq!(
+            quarto_output_path("\u{1b}[1mOutput created: doc.pdf\u{1b}[22m\n", directory),
+            Some(directory.join("doc.pdf"))
+        );
+        assert_eq!(quarto_output_path("nothing written\n", directory), None);
+    }
+
+    #[test]
+    fn quarto_failures_show_the_reason_not_the_progress() {
+        // Captured from Quarto 1.11.9 with no TeX installed.
+        let no_tex = "\u{1b}[1m\u{1b}[34m\nRendering PDF\u{1b}[39m\u{1b}[22m\n\u{1b}[1m\u{1b}[34mrunning lualatex - 1\u{1b}[39m\u{1b}[22m\n\nNo TeX installation was detected.\n\nPlease run 'quarto install tinytex' to install TinyTex.\nIf you prefer, you may install TexLive or another TeX distribution.\n\n\u{1b}[33mWARN: Error encountered when rendering files\u{1b}[39m\n";
+        let message = quarto_failure_message(no_tex);
+        assert!(message.contains("No TeX installation was detected."));
+        assert!(!message.contains("WARN"));
+        assert!(!message.contains('\u{1b}'));
+
+        // And running a Python chunk where Jupyter is not installed.
+        let no_jupyter = "\nStarting python3 kernel...Traceback (most recent call last):\n  File \"/q/share/jupyter/jupyter.py\", line 20, in <module>\n    from notebook import notebook_execute, RestartKernel\nModuleNotFoundError: No module named 'yaml'\nPython 3 installation:\n{}\n\nJupyter is not available in this Python installation.\nInstall with \u{1b}[1mpython3 -m pip install jupyter\u{1b}[22m\n\n\u{1b}[33mWARN: Error encountered when rendering files\u{1b}[39m\n";
+        assert!(
+            quarto_failure_message(no_jupyter).ends_with(
+                "Jupyter is not available in this Python installation.\nInstall with python3 -m pip install jupyter"
+            )
+        );
+        assert_eq!(quarto_failure_message(""), "Quarto reported no output");
+    }
+
+    #[test]
+    fn quarto_has_a_release_asset_for_this_platform() {
+        let (asset, _, binary) = quarto_asset().expect("a supported platform");
+        assert!(asset.starts_with(&format!("quarto-{QUARTO_VERSION}-")));
+        assert!(binary.ends_with(exe("quarto")));
     }
 
     #[test]

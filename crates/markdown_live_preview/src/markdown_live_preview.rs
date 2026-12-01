@@ -641,7 +641,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
                             // canonicalized; fall back to the literal path so
                             // an exactly-spelled reference still evicts.
                             images.push(std::fs::canonicalize(&absolute).unwrap_or(absolute));
-                        } else if extension == "md" {
+                        } else if is_note_extension(extension) {
                             created |=
                                 matches!(change, PathChange::Added | PathChange::AddedOrUpdated);
                             notes.push(absolute);
@@ -2842,7 +2842,7 @@ fn resolve_embed_target(
         let worktree_id = worktree.read(cx).id();
         let worktree = worktree.read(cx);
         for entry in worktree.entries(false, 0) {
-            if !entry.is_file() || entry.path.extension() != Some("md") {
+            if !entry.is_file() || !entry.path.extension().is_some_and(is_note_extension) {
                 continue;
             }
             let Some(rank) = target.rank(entry.path.as_unix_str(), entry.path.file_stem(), || {
@@ -2900,7 +2900,7 @@ impl WikilinkTarget {
         &self.stem
     }
 
-    /// How well the note at `relative_path` (a `.md` file's path in its
+    /// How well the note at `relative_path` (a note's path in its
     /// worktree, with `/` separators) answers to this target; lower is
     /// better and `None` is no match. Among equal ranks the note fewest
     /// folders deep wins, then the first one found.
@@ -8375,6 +8375,28 @@ fn render_frontmatter_block(
     })
 }
 
+const QUARTO_EXTENSION: &str = "qmd";
+
+/// Extensions of the files that are notes: what wikilinks resolve to and
+/// the note graph draws. Quarto documents are Markdown with extras.
+pub fn is_note_extension(extension: &str) -> bool {
+    extension == "md" || extension == QUARTO_EXTENSION
+}
+
+/// Quarto's cross-reference kinds (`@fig-plot`, `@tbl-results`, …), whose
+/// keys share the citation syntax: <https://quarto.org/docs/authoring/cross-references.html>.
+fn is_quarto_cross_reference(key: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "fig", "tbl", "lst", "sec", "eq", "tip", "nte", "wrn", "imp", "cau", "thm", "lem", "cor",
+        "prp", "cnj", "def", "exm", "exr", "sol", "rem", "alg",
+    ];
+    // Quarto capitalizes the label for a reference that opens a sentence:
+    // `@Fig-plot` renders as "Figure 1".
+    key.split_once('-').is_some_and(|(prefix, rest)| {
+        !rest.is_empty() && PREFIXES.contains(&prefix.to_ascii_lowercase().as_str())
+    })
+}
+
 /// Extensions live preview treats as images. Shared by the `![[embed]]`
 /// scanner and the on-disk change watcher so the two agree on what counts.
 fn is_image_extension(extension: &str) -> bool {
@@ -8574,6 +8596,9 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         tags: Vec::new(),
         code: Vec::new(),
         bracket_math: Vec::new(),
+        quarto: buffer
+            .file()
+            .is_some_and(|file| file.path().extension() == Some(QUARTO_EXTENSION)),
     };
 
     let mut block_roots = Vec::new();
@@ -8708,6 +8733,9 @@ struct Extraction<'a> {
     /// Claimed `\(...\)` and `\[...\]` constructs, delimiters included,
     /// sorted and disjoint.
     bracket_math: Vec<Range<usize>>,
+    /// A Quarto document, whose `@fig-…`-style keys are cross-references
+    /// that Quarto resolves, not citations.
+    quarto: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -9787,6 +9815,15 @@ impl Extraction<'_> {
                 if keys.is_empty() {
                     continue;
                 }
+                // `[@fig-a; @fig-b]` and the rare mix with a real citation
+                // are left as written rather than half-rendered.
+                if self.quarto
+                    && keys
+                        .iter()
+                        .any(|key| is_quarto_cross_reference(&inner[key.start + 1..key.end]))
+                {
+                    continue;
+                }
                 let start = region.start + open;
                 let end = region.start + close + 1;
                 if self
@@ -9813,6 +9850,9 @@ impl Extraction<'_> {
             // completion produces. `citation_keys`'s boundary rules already
             // reject an email's or URL's infix `@`.
             for key in citation_keys(region_text) {
+                if self.quarto && is_quarto_cross_reference(&region_text[key.start + 1..key.end]) {
+                    continue;
+                }
                 if bracket_spans
                     .iter()
                     .any(|span| span.start < key.end && key.start < span.end)
