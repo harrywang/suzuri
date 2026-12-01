@@ -118,3 +118,5 @@ scap = "scap"
 # ("output interface"), not a misspelling of "of".
 OIF = "OIF"
 writeable = "writeable"
+# SUZURI: Quarto's theorem cross-reference prefix (`@thm-…`) in `markdown_live_preview`.
+thm = "thm"
