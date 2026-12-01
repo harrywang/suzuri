@@ -1905,6 +1905,132 @@ async fn test_clicking_a_wikilink_opens_the_note(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+async fn test_clicking_a_link_in_a_table_cell_opens_it(cx: &mut TestAppContext) {
+    use project::Fs as _;
+
+    init_test(cx);
+    let fs = project::FakeFs::new(cx.executor());
+    fs.create_dir("/vault".as_ref())
+        .await
+        .expect("failed to create the vault");
+    fs.insert_file(
+        "/vault/Note.md",
+        indoc::indoc! {r"
+            intro
+
+            | Path | Wiki | Text |
+            | --- | --- | --- |
+            | [Methods](<notes/Method.md>) | [[Method\|Methods]] | plain words |
+        "}
+        .as_bytes()
+        .to_vec(),
+    )
+    .await;
+    fs.create_dir("/vault/notes".as_ref())
+        .await
+        .expect("failed to create the notes folder");
+    fs.insert_file("/vault/notes/Method.md", b"# Method\n".to_vec())
+        .await;
+    let project = project::Project::test(fs.clone(), ["/vault".as_ref()], cx).await;
+    let registry = project.read_with(cx, |project, _| project.languages().clone());
+    registry.add(language::markdown_lang());
+    registry.add(markdown_inline_lang());
+    let (workspace, cx) = cx
+        .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
+
+    let open_note = |cx: &mut gpui::VisualTestContext| {
+        let path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("/vault/Note.md", cx)
+            })
+            .expect("the note is in the vault");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_path(path, None, true, window, cx)
+        })
+    };
+    let active_file = |cx: &mut gpui::VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            let editor = workspace.active_item_as::<Editor>(cx)?;
+            let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+            Some(buffer.read(cx).file()?.path().as_unix_str().to_string())
+        })
+    };
+    let editing_a_cell = |note: &Entity<Editor>, cx: &mut gpui::VisualTestContext| {
+        note.read_with(cx, |editor, _| {
+            editor
+                .addon::<LivePreviewAddon>()
+                .and_then(|addon| addon.active_cell.as_ref())
+                .is_some()
+        })
+    };
+    // A press and release near the start of a cell's text, where a link
+    // label begins.
+    let click_cell = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+        let cell = cx.debug_bounds(selector).expect("the cell is rendered");
+        let position = gpui::point(
+            cell.origin.x + gpui::px(14.),
+            cell.origin.y + cell.size.height / 2.,
+        );
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.simulate_mouse_down(position, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(position, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    for selector in ["mdlp-cell-0-0", "mdlp-cell-0-1"] {
+        let note = open_note(cx)
+            .await
+            .expect("failed to open the note")
+            .downcast::<Editor>()
+            .expect("a markdown file opens in an editor");
+        cx.run_until_parked();
+        assert_eq!(active_file(cx).as_deref(), Some("Note.md"));
+
+        click_cell(selector, cx);
+        assert_eq!(
+            active_file(cx).as_deref(),
+            Some("notes/Method.md"),
+            "clicking the link in {selector} opens its note"
+        );
+        assert!(
+            !editing_a_cell(&note, cx),
+            "a link click leaves {selector} rendered"
+        );
+    }
+
+    // A press on a cell's plain text still opens the cell for editing.
+    let note = open_note(cx)
+        .await
+        .expect("failed to open the note")
+        .downcast::<Editor>()
+        .expect("a markdown file opens in an editor");
+    cx.run_until_parked();
+    click_cell("mdlp-cell-0-2", cx);
+    assert_eq!(active_file(cx).as_deref(), Some("Note.md"));
+    assert!(
+        editing_a_cell(&note, cx),
+        "a press on plain text opens the cell editor"
+    );
+}
+
+#[test]
+fn test_wikilink_cell_text() {
+    assert_eq!(
+        wikilink_cell_text("[[Method]]"),
+        "[Method](<suzuri-wikilink:Method>)"
+    );
+    assert_eq!(
+        wikilink_cell_text(r"see [[Method#Sampling\|the method]] here"),
+        "see [the method](<suzuri-wikilink:Method#Sampling>) here"
+    );
+    // What link syntax cannot carry stays the plain display text.
+    assert_eq!(wikilink_cell_text("[[a>b]]"), "a>b");
+    assert_eq!(wikilink_cell_text("[[note|x]y]]"), "x]y");
+    assert_eq!(wikilink_cell_text("`[[literal]]`"), "`[[literal]]`");
+    assert_eq!(wikilink_cell_text("![[embed.png]]"), "![[embed.png]]");
+}
+
 #[test]
 fn test_heading_slug() {
     assert_eq!(heading_slug("my heading"), "my-heading");

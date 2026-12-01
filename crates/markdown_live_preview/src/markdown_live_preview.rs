@@ -2252,7 +2252,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     let start = range.start.to_offset(&snapshot);
                     let end = range.end.to_offset(&snapshot);
                     let text: String = snapshot.text_for_range(start..end).collect();
-                    let text = wikilink_display_text(text.trim()).into_owned();
+                    let text = wikilink_cell_text(text.trim()).into_owned();
                     split_cell_math(&text)
                         .into_iter()
                         .map(|piece| match piece {
@@ -3810,6 +3810,40 @@ fn code_span_ranges(text: &str) -> Vec<Range<usize>> {
 /// Rewrite them to the same display text concealment shows. Embeds (`![[..]]`)
 /// and code spans are left raw, matching `scan_wikilinks`.
 fn wikilink_display_text(text: &str) -> Cow<'_, str> {
+    replace_wikilinks(text, |_, display| display.to_string())
+}
+
+/// The destination scheme a table cell's wikilink is rewritten to, so the
+/// cell's link click can tell it from a markdown link and open the note by
+/// name, as clicking a wikilink in the body does.
+const CELL_WIKILINK_SCHEME: &str = "suzuri-wikilink:";
+
+/// Like `wikilink_display_text`, but each wikilink becomes a markdown link
+/// the cell can open. A target or label that markdown link syntax cannot
+/// carry falls back to the plain display text.
+fn wikilink_cell_text(text: &str) -> Cow<'_, str> {
+    replace_wikilinks(text, |inner, display| {
+        let target = match inner.find('|') {
+            // Inside a pipe table the alias pipe is escaped as `\|`.
+            Some(pipe) => inner[..pipe].trim_end_matches('\\'),
+            None => inner,
+        }
+        .trim();
+        let carries = |text: &str, forbidden: &[char]| !text.contains(forbidden);
+        if target.is_empty()
+            || !carries(target, &['<', '>', '\\'])
+            || !carries(display, &['[', ']'])
+        {
+            return display.to_string();
+        }
+        format!("[{display}](<{CELL_WIKILINK_SCHEME}{target}>)")
+    })
+}
+
+/// Rewrites each `[[..]]` in `text` to `replacement(inner, display)`, where
+/// `display` is what concealment shows for it. Embeds (`![[..]]`) and code
+/// spans are left raw, matching `scan_wikilinks`.
+fn replace_wikilinks(text: &str, replacement: impl Fn(&str, &str) -> String) -> Cow<'_, str> {
     if !text.contains("[[") {
         return Cow::Borrowed(text);
     }
@@ -3846,7 +3880,7 @@ fn wikilink_display_text(text: &str) -> Cow<'_, str> {
             None => inner,
         };
         out.push_str(&text[copied..open]);
-        out.push_str(display);
+        out.push_str(&replacement(inner, display));
         copied = close + 2;
     }
     if copied == 0 {
@@ -5126,7 +5160,7 @@ enum CellPiece {
 fn render_cell_pieces(
     cell_id: SharedString,
     pieces: &[CellPiece],
-    style: &MarkdownStyle,
+    markdown_element: &dyn Fn(&Entity<Markdown>) -> MarkdownElement,
 ) -> AnyElement {
     // `min_w_0` is load-bearing: as a flex item the markdown container would
     // otherwise take its min-content width, which for text measured without a
@@ -5136,7 +5170,7 @@ fn render_cell_pieces(
     if let [CellPiece::Text { markdown, .. }] = pieces {
         return div()
             .min_w_0()
-            .child(MarkdownElement::new(markdown.clone(), style.clone()))
+            .child(markdown_element(markdown))
             .into_any_element();
     }
     h_flex()
@@ -5158,7 +5192,7 @@ fn render_cell_pieces(
                     .when(*space_after && index + 1 < pieces.len(), |this| {
                         this.mr(rems(0.3))
                     })
-                    .child(MarkdownElement::new(markdown.clone(), style.clone()))
+                    .child(markdown_element(markdown))
                     .into_any_element(),
                 CellPiece::Math(key) => {
                     let key = key.clone();
@@ -5253,6 +5287,20 @@ fn render_table_block(
             (visible_width - gutter_width - block_cx.margins.right - gpui::px(38.))
                 .max(gpui::px(200.));
         let colors = block_cx.app.theme().colors().clone();
+        let text_pressed = Rc::new(std::cell::Cell::new(false));
+        let cell_markdown_element = |markdown: &Entity<Markdown>| {
+            let editor = editor.clone();
+            let text_pressed = text_pressed.clone();
+            MarkdownElement::new(markdown.clone(), style.clone())
+                .on_url_click(move |url, window, cx| open_cell_link(&editor, &url, window, cx))
+                // Reported only for a press off any link. Blocking it keeps
+                // the markdown from taking focus for a selection; the cell's
+                // own press handler opens the cell editor instead.
+                .on_source_click(move |_, _, _, _| {
+                    text_pressed.set(true);
+                    true
+                })
+        };
 
         let (active_range, active_editor) = editor
             .upgrade()
@@ -5575,12 +5623,23 @@ fn render_table_block(
                         )
                         .into(),
                         pieces,
-                        &style,
+                        &cell_markdown_element,
                     ))
                     .cursor_text()
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        cx.stop_propagation();
-                        start_cell_edit(weak.clone(), cell_range.clone(), window, cx);
+                    .on_mouse_down(MouseButton::Left, {
+                        let text_pressed = text_pressed.clone();
+                        move |_, window, cx| {
+                            cx.stop_propagation();
+                            // The cell's markdown sees the press first and
+                            // claims any press on its text. One it did not
+                            // report as plain text landed on a link, which it
+                            // opens on release, so the cell stays rendered.
+                            let pressed_plain_text = text_pressed.replace(false);
+                            if window.default_prevented() && !pressed_plain_text {
+                                return;
+                            }
+                            start_cell_edit(weak.clone(), cell_range.clone(), window, cx);
+                        }
                     });
             }
             cell
@@ -6930,6 +6989,18 @@ fn render_rule_block(
             .child(div().flex_1().h(gpui::px(2.)).bg(border_color))
             .into_any_element()
     })
+}
+
+fn open_cell_link(
+    editor: &WeakEntity<Editor>,
+    destination: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match destination.strip_prefix(CELL_WIKILINK_SCHEME) {
+        Some(target) => open_wikilink(editor, target, window, cx),
+        None => open_markdown_link(editor, destination, window, cx),
+    }
 }
 
 fn open_link(
