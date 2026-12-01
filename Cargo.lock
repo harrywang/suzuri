@@ -11063,8 +11063,10 @@ dependencies = [
  "lsp",
  "markdown",
  "math_render",
+ "mermaid_render",
  "multi_buffer",
  "node_runtime",
+ "paths",
  "pdf_viewer",
  "pretty_assertions",
  "project",
@@ -13339,6 +13341,7 @@ dependencies = [
  "release_channel",
  "remote",
  "remote_server",
+ "search",
  "semver",
  "serde",
  "serde_json",
@@ -13351,6 +13354,7 @@ dependencies = [
  "ui",
  "util",
  "workspace",
+ "zed_actions",
 ]
 
 [[package]]

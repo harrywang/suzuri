@@ -1634,6 +1634,7 @@
     "context": "PdfViewer",
     "bindings": {
       "ctrl-c": "pdf_viewer::CopyDocumentText",
+      "ctrl-f": "buffer_search::Deploy",
       "ctrl-=": "pdf_viewer::ZoomIn",
       "ctrl-+": "pdf_viewer::ZoomIn",
       "ctrl--": "pdf_viewer::ZoomOut",

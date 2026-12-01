@@ -66,7 +66,10 @@ cargo run ~/path/to/other/project          # open a different folder (see note b
 
 ./script/clippy                            # NOT cargo clippy; adds --release --all-targets
                                            # --all-features --deny warnings, plus cargo-shear,
-                                           # typos, and buf lint when installed locally
+                                           # typos, and buf lint when installed locally. The
+                                           # chain stops at the first tool missing, so without
+                                           # cargo-shear neither typos nor buf runs
+./script/clippy -p zed -p typeset_preview  # same flags, only those crates (no --workspace)
 cargo fmt --all -- --check
 
 cargo nextest run --workspace --no-fail-fast --no-tests=warn   # what CI runs

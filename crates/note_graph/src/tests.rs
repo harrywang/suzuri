@@ -417,3 +417,25 @@ async fn changes_during_an_index_pass_do_not_restart_it(cx: &mut TestAppContext)
     });
     assert!(shown(&view, cx).contains(&("Late".to_string(), 1)));
 }
+
+#[gpui::test]
+async fn a_quarto_document_is_a_note(cx: &mut TestAppContext) {
+    let Fixture { fs, workspace, cx } = open_vault(cx).await;
+    fs.insert_file(
+        path!("/vault/Report.qmd"),
+        b"Builds on [[Gamma]].\n".to_vec(),
+    )
+    .await;
+    redraw(cx);
+
+    let view = open_graph("Report.qmd", &workspace, cx).await;
+    assert_eq!(shown(&view, cx), names(&[("Report", 0), ("Gamma", 1)]));
+
+    open_file("Gamma.md", &workspace, cx).await;
+    redraw(cx);
+    assert_eq!(
+        shown(&view, cx),
+        names(&[("Gamma", 0), ("Alpha", 1), ("Report", 1)]),
+        "the link from the Quarto document is a backlink too"
+    );
+}

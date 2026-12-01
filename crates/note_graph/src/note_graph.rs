@@ -93,9 +93,10 @@ fn active_note(workspace: &Workspace, cx: &App) -> Option<ActiveNote> {
     })
 }
 
-/// Wikilinks only ever resolve to `.md` files, so those are the notes.
 fn is_note(path: &ProjectPath) -> bool {
-    path.path.extension() == Some("md")
+    path.path
+        .extension()
+        .is_some_and(markdown_live_preview::is_note_extension)
 }
 
 /// Opens the graph for the note in the active editor, in a split beside

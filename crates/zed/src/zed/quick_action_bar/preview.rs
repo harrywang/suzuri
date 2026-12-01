@@ -24,7 +24,13 @@ impl QuickActionBar {
         let active_item = self.active_item.as_ref()?;
         let editor = active_item.act_as::<Editor>(cx);
 
+        // SUZURI: typeset files come first, because a Quarto document is also
+        // Markdown and its preview is the rendered PDF.
         let preview_target = if let Some(editor) = &editor
+            && let Some(label) = typeset_preview::preview_label_for_editor(editor, cx)
+        {
+            PreviewTarget::Typeset(editor.clone(), label)
+        } else if let Some(editor) = &editor
             && MarkdownPreviewView::is_markdown_file(editor, cx)
         {
             PreviewTarget::Markdown(editor.clone())
@@ -36,10 +42,6 @@ impl QuickActionBar {
             && TabularDataPreviewPane::is_tabular_data_file(editor, cx)
         {
             PreviewTarget::TabularData(editor.clone())
-        } else if let Some(editor) = editor
-            && let Some(label) = typeset_preview::preview_label_for_editor(&editor, cx)
-        {
-            PreviewTarget::Typeset(editor, label)
         } else {
             return None;
         };
@@ -76,7 +78,11 @@ impl QuickActionBar {
         // Obsidian-style source-mode toggle for markdown buffers: flips the
         // per-editor live preview off so the raw markdown shows.
         let source_mode_button = match &preview_target {
-            PreviewTarget::Markdown(editor) => {
+            // SUZURI: a Quarto document is Markdown with a PDF preview, and
+            // keeps its source-mode toggle.
+            PreviewTarget::Markdown(editor) | PreviewTarget::Typeset(editor, _)
+                if MarkdownPreviewView::is_markdown_file(editor, cx) =>
+            {
                 let source_mode =
                     !markdown_live_preview::is_live_preview_enabled(editor.read(cx), cx);
                 let editor = editor.clone();

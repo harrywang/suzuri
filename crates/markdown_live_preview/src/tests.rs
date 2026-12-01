@@ -684,11 +684,11 @@ fn test_parse_frontmatter_properties() {
 
     let scalar = |value: &FrontmatterValue| match value {
         FrontmatterValue::Scalar(text) => text.clone(),
-        FrontmatterValue::List(_) => panic!("expected scalar"),
+        _ => panic!("expected scalar"),
     };
     let list = |value: &FrontmatterValue| match value {
         FrontmatterValue::List(items) => items.clone(),
-        FrontmatterValue::Scalar(_) => panic!("expected list"),
+        _ => panic!("expected list"),
     };
 
     assert_eq!(by_key[0].0, "title");
@@ -704,6 +704,37 @@ fn test_parse_frontmatter_properties() {
     // (quoted) text, so an in-place rewrite replaces exactly the value.
     let title = &properties[0];
     assert_eq!(&source[title.value_span.clone()], " \"Some Note\"");
+}
+
+#[test]
+fn test_parse_frontmatter_nested_mapping() {
+    // Issue #207: a nested mapping used to show as "Empty".
+    let source = indoc::indoc! {r#"
+        ---
+        period:
+          start: "2026-03"
+          end: "2026-09"
+        venue:
+          # where it was held
+          name: ICIS
+          location:
+            city: Bangkok
+        title: After
+        ---"#};
+
+    let properties = parse_frontmatter_properties(source);
+    assert_eq!(properties.len(), 3);
+    assert!(matches!(
+        &properties[0].value,
+        FrontmatterValue::Mapping(entries) if entries == &["start: 2026-03", "end: 2026-09"]
+    ));
+    // Only direct children are summarized; a child that nests further
+    // shows as `key: …`.
+    assert!(matches!(
+        &properties[1].value,
+        FrontmatterValue::Mapping(entries) if entries == &["name: ICIS", "location: …"]
+    ));
+    assert!(matches!(&properties[2].value, FrontmatterValue::Scalar(text) if text == "After"));
 }
 
 #[test]
@@ -4078,6 +4109,7 @@ async fn test_callouts_render_as_callout_blocks(cx: &mut TestAppContext) {
                 kind: CalloutKind::Warning,
                 title,
                 collapse: None,
+                syntax: CalloutSyntax::Quote,
             } if title == "Careful"
         ),
         "expected a warning callout"
@@ -4291,6 +4323,8 @@ async fn test_resolve_embed_target(cx: &mut TestAppContext) {
         "/vault/notes/Method.md",
         "/vault/notes/deep/Method.md",
         "/vault/archive/Index.md",
+        "/vault/Index.qmd",
+        "/vault/notes/Analysis.qmd",
     ] {
         fs.insert_file(path, Vec::new()).await;
     }
@@ -4325,6 +4359,21 @@ async fn test_resolve_embed_target(cx: &mut TestAppContext) {
     assert_eq!(
         resolve(None, "notes/Method.md", cx),
         Some(PathBuf::from("/vault/notes/Method.md"))
+    );
+    // Quarto documents are notes too. A bare name still prefers the `.md`
+    // note, whose path matches it in full; spelling out `.qmd` picks the
+    // Quarto document.
+    assert_eq!(
+        resolve(None, "Analysis", cx),
+        Some(PathBuf::from("/vault/notes/Analysis.qmd"))
+    );
+    assert_eq!(
+        resolve(Some("/vault"), "Index", cx),
+        Some(PathBuf::from("/vault/Index.md"))
+    );
+    assert_eq!(
+        resolve(None, "Index.qmd", cx),
+        Some(PathBuf::from("/vault/Index.qmd"))
     );
     assert_eq!(resolve(None, "Nowhere", cx), None);
 }
@@ -4853,6 +4902,338 @@ async fn test_bare_in_text_citations_chip_and_flag_like_bracketed(cx: &mut TestA
         highlighted_texts(&editor, CITATION_UNKNOWN, cx),
         vec!["@somehandle"],
         "the bare key that resolves to nothing flags, like a bracketed one"
+    );
+}
+
+const QUARTO_CROSS_REFERENCES: &str = "See @fig-plot and [@tbl-a; @tbl-b], as @sec-intro and \
+     [@smith2020] show. @Fig-plot opens a sentence, while @fig- and @nonsense-x are not \
+     cross-references.\n";
+const QUARTO_BIBLIOGRAPHY: &str =
+    "@article{smith2020,\n  title = {A Study},\n  year = {2020},\n}\n";
+
+/// A `.qmd` file opens as Markdown through the shipped `file_types` default,
+/// and Quarto's cross-references (`@fig-…`, `[@tbl-…]`), which Quarto
+/// resolves itself, are neither citation chips nor unresolved-key flags.
+#[gpui::test]
+async fn test_quarto_documents_preview_with_cross_references_left_plain(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[
+            ("Paper.qmd", QUARTO_CROSS_REFERENCES),
+            ("refs.bib", QUARTO_BIBLIOGRAPHY),
+        ],
+        "Paper.qmd",
+    )
+    .await;
+    cx.run_until_parked();
+
+    let language = editor.read_with(cx, |editor, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .and_then(|buffer| buffer.read(cx).language().map(|language| language.name()))
+    });
+    assert_eq!(language, Some(LanguageName::new("Markdown")));
+    assert_eq!(highlighted_texts(&editor, CITATION, cx), vec!["@smith2020"]);
+    let mut unknown = highlighted_texts(&editor, CITATION_UNKNOWN, cx);
+    unknown.sort();
+    assert_eq!(
+        unknown,
+        vec!["@fig", "@nonsense-x"],
+        "only keys that are not cross-references are checked against refs.bib"
+    );
+}
+
+/// The same text in a plain note keeps the citation reading, so a `.bib` key
+/// that happens to look like `sec-2020` still resolves there.
+#[gpui::test]
+async fn test_cross_reference_shaped_keys_stay_citations_outside_quarto(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) = markdown_vault_test_context(
+        cx,
+        &[
+            ("Note.md", QUARTO_CROSS_REFERENCES),
+            ("refs.bib", QUARTO_BIBLIOGRAPHY),
+        ],
+        "Note.md",
+    )
+    .await;
+    cx.run_until_parked();
+
+    let mut unknown = highlighted_texts(&editor, CITATION_UNKNOWN, cx);
+    unknown.sort();
+    assert_eq!(
+        unknown,
+        vec![
+            "@Fig-plot",
+            "@fig",
+            "@fig-plot",
+            "@nonsense-x",
+            "@sec-intro",
+            "@tbl-a",
+            "@tbl-b"
+        ]
+    );
+}
+
+/// Everything Quarto-specific below, as one document. It opens with a plain
+/// line so the cursor, parked at the start, touches none of it.
+const QUARTO_SYNTAX: &str = "\
+Intro line.
+
+## Methods {#sec-methods}
+
+::: {.callout-note title=\"Read first\"}
+A note body.
+:::
+
+::: {.callout-tip}
+## Lifted title
+
+A tip body.
+:::
+
+::: callout-important
+Important body.
+:::
+
+::: {.callout-caution collapse=\"true\"}
+Folded body.
+:::
+
+::: {.column-margin}
+::: {.callout-warning}
+Nested in a plain div.
+:::
+:::
+
+```markdown
+::: {.callout-note}
+Inside a code block.
+:::
+```
+
+| Stone | Ratio |
+|-------|-------|
+| Duan  | 0.82  |
+
+: Grinding ratios {#tbl-ratios}
+
+See [the stone]{.smallcaps} and $\\frac{a}{b}$, {not attributes}, {#id} mid-line.
+
+::: {.callout-note}
+Never closed.
+";
+
+fn callouts(
+    editor: &Entity<Editor>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<(CalloutKind, String, Option<bool>, CalloutSyntax)> {
+    editor.update(cx, |editor, cx| {
+        extract_markers(editor, cx)
+            .expect("markdown buffer should produce markers")
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockRenderKind::Callout {
+                    kind,
+                    title,
+                    collapse,
+                    syntax,
+                } => Some((*kind, title.clone(), *collapse, *syntax)),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Quarto's `::: {.callout-*}` fenced divs render as callout cards, with
+/// Quarto's own title rules and colors. Fences inside a code block, a div
+/// that is not a callout, and a callout never closed stay as written.
+#[gpui::test]
+async fn test_quarto_callouts_render_as_callout_cards(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) =
+        markdown_vault_test_context(cx, &[("Paper.qmd", QUARTO_SYNTAX)], "Paper.qmd").await;
+    cx.run_until_parked();
+
+    let div = |title_from_heading| CalloutSyntax::QuartoDiv { title_from_heading };
+    assert_eq!(
+        callouts(&editor, cx),
+        vec![
+            (
+                CalloutKind::Note,
+                "Read first".to_string(),
+                None,
+                div(false)
+            ),
+            (
+                CalloutKind::Tip,
+                "Lifted title".to_string(),
+                None,
+                div(true)
+            ),
+            (
+                CalloutKind::Danger,
+                "Important".to_string(),
+                None,
+                div(false)
+            ),
+            (
+                CalloutKind::Warning,
+                "Caution".to_string(),
+                Some(true),
+                div(false)
+            ),
+            (
+                CalloutKind::Warning,
+                "Warning".to_string(),
+                None,
+                div(false)
+            ),
+        ]
+    );
+}
+
+/// The same text in a plain note renders exactly as before: Pandoc's fenced
+/// divs and attribute blocks are not Markdown, so `.md` keeps them as text.
+#[gpui::test]
+async fn test_quarto_syntax_stays_text_in_a_plain_note(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) =
+        markdown_vault_test_context(cx, &[("Note.md", QUARTO_SYNTAX)], "Note.md").await;
+    cx.run_until_parked();
+
+    assert_eq!(callouts(&editor, cx), Vec::new());
+    let display = editor.update(cx, |editor, cx| editor.display_text(cx));
+    for attribute in [
+        "{#sec-methods}",
+        "{#tbl-ratios}",
+        "{.smallcaps}",
+        "::: {.callout-tip}",
+    ] {
+        assert!(
+            display.contains(attribute),
+            "{attribute} missing from:\n{display}"
+        );
+    }
+}
+
+/// Attribute blocks are hidden in a Quarto document, each revealed when the
+/// cursor touches it; braces that are not attributes stay.
+#[gpui::test]
+async fn test_quarto_attributes_hide_until_touched(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) =
+        markdown_vault_test_context(cx, &[("Paper.qmd", QUARTO_SYNTAX)], "Paper.qmd").await;
+    cx.run_until_parked();
+
+    let display = editor.update(cx, |editor, cx| {
+        editor.display_text(cx).replace('\u{200b}', "")
+    });
+    for hidden in ["{#sec-methods}", "{#tbl-ratios}", "{.smallcaps}"] {
+        assert!(
+            !display.contains(hidden),
+            "{hidden} still shown in:\n{display}"
+        );
+    }
+    assert!(
+        display.contains("Methods\n"),
+        "the heading keeps its text:\n{display}"
+    );
+    assert!(display.contains(": Grinding ratios\n"), "{display}");
+    for kept in ["{not attributes}", "{#id} mid-line", "::: {.column-margin}"] {
+        assert!(display.contains(kept), "{kept} was hidden:\n{display}");
+    }
+
+    // Touching the heading's attribute reveals it, as other syntax reveals.
+    editor.update_in(cx, |editor, window, cx| {
+        let offset = QUARTO_SYNTAX
+            .find("{#sec-methods}")
+            .expect("fixture has the heading");
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([MultiBufferOffset(offset + 2)..MultiBufferOffset(offset + 2)])
+        });
+    });
+    cx.run_until_parked();
+    let display = editor.update(cx, |editor, cx| {
+        editor.display_text(cx).replace('\u{200b}', "")
+    });
+    assert!(display.contains("{#sec-methods}"), "{display}");
+}
+
+#[test]
+fn test_quarto_div_openers() {
+    let callout = |kind, name: &str, title: Option<&str>, collapse| {
+        Some(Some(QuartoCallout {
+            kind,
+            name: name.to_string(),
+            title: title.map(str::to_string),
+            collapse,
+        }))
+    };
+    assert_eq!(
+        parse_quarto_div_opener("::: {.callout-note}"),
+        callout(CalloutKind::Note, "note", None, None)
+    );
+    assert_eq!(
+        parse_quarto_div_opener(
+            ":::: {#c1 .callout-warning title='Two words' collapse=false} ::::"
+        ),
+        callout(
+            CalloutKind::Warning,
+            "warning",
+            Some("Two words"),
+            Some(false)
+        )
+    );
+    assert_eq!(
+        parse_quarto_div_opener("::: callout-tip"),
+        callout(CalloutKind::Tip, "tip", None, None)
+    );
+    assert_eq!(parse_quarto_div_opener("::: {.column-margin}"), Some(None));
+    assert_eq!(parse_quarto_div_opener(":::"), None, "a closing fence");
+    assert_eq!(
+        parse_quarto_div_opener(":: {.callout-note}"),
+        None,
+        "two colons"
+    );
+    assert_eq!(parse_quarto_div_opener("::: two words"), None);
+    assert_eq!(parse_quarto_div_opener("text ::: {.callout-note}"), None);
+}
+
+#[test]
+fn test_quarto_callout_body() {
+    let source = "::: {.callout-tip}\n## Lifted\n\nBody line.\n:::\n\n[ref]: https://example.com";
+    assert_eq!(
+        quarto_callout_body(source, true),
+        "\nBody line.\n\n[ref]: https://example.com"
+    );
+    assert_eq!(
+        quarto_callout_body(source, false),
+        "## Lifted\n\nBody line.\n\n[ref]: https://example.com"
+    );
+}
+
+#[test]
+fn test_quarto_attribute_spans() {
+    let spans = |text: &str| {
+        quarto_attribute_spans(text)
+            .into_iter()
+            .map(|span| text[span].to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(spans("Methods {#sec-methods}"), vec![" {#sec-methods}"]);
+    assert_eq!(spans(": Caption {#tbl-a}  "), vec![" {#tbl-a}"]);
+    assert_eq!(
+        spans("![A stone](a.png){#fig-a width=50%}"),
+        vec!["{#fig-a width=50%}"]
+    );
+    assert_eq!(spans("[small]{.smallcaps} text"), vec!["{.smallcaps}"]);
+    assert_eq!(spans("Two\nlines {#a}\nthree"), vec![" {#a}"]);
+    assert!(spans("$\\frac{a}{b}$ and x{.5} and \\mathbb{R}").is_empty());
+    assert!(spans("prose {like this} and {#id} mid-line").is_empty());
+    assert!(spans("a {#broken").is_empty());
+    assert!(
+        spans("::: {.column-margin}").is_empty(),
+        "a div fence keeps its attributes"
     );
 }
 
@@ -8095,5 +8476,251 @@ async fn test_remote_relative_markdown_link_renders_pdf(
         !server_fs
             .is_file(path!("/workspace/manuscript/refs/missing.md").as_ref())
             .await
+    );
+}
+
+const WIDE_MERMAID_NOTE: &str = indoc::indoc! {"
+    ˇplain line
+
+    ```mermaid
+    flowchart LR
+      A[Alpha alpha alpha] --> B[Bravo bravo bravo] --> C[Charlie charlie charlie] --> D[Delta delta delta] --> E[Echo echo echo]
+    ```
+
+    after
+"};
+
+/// Lets the vendor renderer finish its background Mermaid layout, raster, and
+/// debounced zoom re-raster.
+fn settle_mermaid(cx: &mut EditorTestContext) {
+    for _ in 0..5 {
+        cx.executor().run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+    }
+    cx.executor().run_until_parked();
+}
+
+/// Live preview leaves in-place diagram zoom to the vendor `markdown` crate
+/// (#208): Cmd/Ctrl+scroll over a rendered diagram must reach its handler
+/// ahead of the editor's own scroll listener, and the zoom must survive the
+/// recompute that an edit above the diagram triggers.
+#[gpui::test]
+async fn test_mermaid_zooms_in_place_with_modified_scroll(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(WIDE_MERMAID_NOTE);
+    settle_mermaid(&mut cx);
+    let before = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should render as a block");
+    let scroll_before =
+        cx.update_editor(|editor, window, cx| editor.snapshot(window, cx).scroll_position());
+
+    for _ in 0..5 {
+        cx.cx.simulate_event(gpui::ScrollEvent {
+            position: before.center(),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
+            modifiers: Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+    }
+    settle_mermaid(&mut cx);
+
+    let zoomed = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the zoomed diagram should still render");
+    assert!(
+        zoomed.size.height > before.size.height,
+        "Cmd+scroll should zoom the diagram in: {before:?} -> {zoomed:?}"
+    );
+    let scroll_after =
+        cx.update_editor(|editor, window, cx| editor.snapshot(window, cx).scroll_position());
+    assert_eq!(
+        scroll_before, scroll_after,
+        "the zoom gesture must not also scroll the note"
+    );
+
+    cx.update_editor(|editor, window, cx| editor.handle_input("x", window, cx));
+    settle_mermaid(&mut cx);
+    let after_edit = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should still render after an edit above it");
+    assert_eq!(
+        after_edit.size, zoomed.size,
+        "an edit above the diagram must keep its zoom"
+    );
+}
+
+#[gpui::test]
+async fn test_open_diagram_button_only_on_mermaid_blocks(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(WIDE_MERMAID_NOTE);
+    settle_mermaid(&mut cx);
+    assert!(
+        cx.cx.debug_bounds("mdlp-open-diagram").is_some(),
+        "a rendered diagram should offer to open in its own tab"
+    );
+
+    cx.set_state(indoc::indoc! {"
+        ˇplain line
+
+        ```rust
+        fn main() {}
+        ```
+    "});
+    settle_mermaid(&mut cx);
+    assert!(cx.cx.debug_bounds("mdlp-prose-block").is_some());
+    assert!(
+        cx.cx.debug_bounds("mdlp-open-diagram").is_none(),
+        "an ordinary code block is not a diagram"
+    );
+}
+
+#[gpui::test]
+async fn test_open_diagram_click_keeps_the_block_rendered(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(WIDE_MERMAID_NOTE);
+    settle_mermaid(&mut cx);
+    let block = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should render as a block");
+    cx.cx
+        .simulate_mouse_move(block.center(), None, Modifiers::default());
+    cx.executor().run_until_parked();
+    let button = cx
+        .cx
+        .debug_bounds("mdlp-open-diagram")
+        .expect("the button should render");
+    let selection_before = cx.update_editor(|editor, _, cx| {
+        editor
+            .selections
+            .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
+            .range()
+    });
+    cx.cx.simulate_click(button.center(), Modifiers::default());
+    settle_mermaid(&mut cx);
+
+    assert!(
+        cx.cx.debug_bounds("mdlp-prose-block").is_some(),
+        "clicking the button must not reveal the diagram's source"
+    );
+    let selection_after = cx.update_editor(|editor, _, cx| {
+        editor
+            .selections
+            .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
+            .range()
+    });
+    assert_eq!(selection_before, selection_after);
+}
+
+/// A diagram wider than the note keeps its natural size and scrolls sideways
+/// rather than shrinking to the editor's width (zed#61051), which the docs
+/// promise. A fitted diagram would get shorter in a narrow window.
+#[gpui::test]
+async fn test_wide_mermaid_keeps_natural_size_in_narrow_window(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {"
+        ˇplain line
+
+        ```mermaid
+        flowchart LR
+          A[Alpha alpha alpha] --> B[Bravo bravo bravo] --> C[Charlie charlie charlie] --> D[Delta delta delta] --> E[Echo echo echo] --> F[Foxtrot foxtrot] --> G[Golf golf golf] --> H[Hotel hotel] --> I[India india] --> J[Juliet juliet] --> K[Kilo kilo kilo] --> L[Lima lima lima]
+        ```
+
+        after
+    "});
+    settle_mermaid(&mut cx);
+    let wide = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should render as a block");
+    cx.cx
+        .simulate_resize(gpui::size(gpui::px(600.), gpui::px(1080.)));
+    settle_mermaid(&mut cx);
+    let narrow = cx
+        .cx
+        .debug_bounds("mdlp-prose-block")
+        .expect("the diagram should still render");
+    assert!(narrow.size.width < wide.size.width);
+    assert_eq!(
+        narrow.size.height, wide.size.height,
+        "a wide diagram should scroll, not shrink, in a narrow window"
+    );
+}
+
+#[test]
+fn test_mermaid_diagram_source() {
+    use crate::diagram_tab::mermaid_diagram_source;
+
+    assert_eq!(
+        mermaid_diagram_source("```mermaid\nflowchart LR\n  A --> B\n```\n").as_deref(),
+        Some("flowchart LR\n  A --> B")
+    );
+    assert_eq!(
+        mermaid_diagram_source("~~~mermaid 150\ngraph TD\n  A\n~~~\n").as_deref(),
+        Some("graph TD\n  A"),
+        "a tilde fence with a scale is still a diagram"
+    );
+    assert_eq!(
+        mermaid_diagram_source("```mermaidish\ngraph TD\n```\n"),
+        None
+    );
+    assert_eq!(mermaid_diagram_source("```rust\nfn main() {}\n```\n"), None);
+    assert_eq!(mermaid_diagram_source("```mermaid\n```\n"), None);
+}
+
+#[gpui::test]
+fn test_diagram_png_is_sharper_than_inline(cx: &mut TestAppContext) {
+    init_test(cx);
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory
+        .path()
+        .join("nested")
+        .join("note diagram at line 3.png");
+    let (theme, svg_renderer) =
+        cx.update(|cx| (crate::diagram_tab::mermaid_theme(cx), cx.svg_renderer()));
+
+    crate::diagram_tab::write_diagram_png("flowchart LR\n  A --> B", &theme, &svg_renderer, &path)
+        .expect("the diagram should render to a PNG");
+
+    let natural = {
+        let svg = mermaid_render::render_to_svg("flowchart LR\n  A --> B", &theme, &svg_renderer)
+            .expect("svg");
+        let tree = svg_renderer.parse_svg(svg.as_bytes()).expect("parse");
+        svg_renderer
+            .render_parsed(&tree, 0.5)
+            .expect("raster")
+            .size(0)
+    };
+    let png = image::open(&path).expect("the file should be a readable PNG");
+    // resvg rounds each raster's size to whole pixels.
+    assert!(
+        (png.width() as i32 - natural.width.0 * 3).abs() <= 3,
+        "expected about 3x the natural width {natural:?}, got {}",
+        png.width()
+    );
+    let pixels = png.to_rgba8();
+    assert!(
+        pixels.pixels().all(|pixel| pixel.0[3] == 255),
+        "the image viewer draws a checkerboard behind transparency"
+    );
+    let corner = *pixels.get_pixel(0, 0);
+    assert!(
+        pixels.pixels().any(|pixel| *pixel != corner),
+        "the diagram should not be blank"
+    );
+
+    assert!(
+        crate::diagram_tab::write_diagram_png("not a diagram", &theme, &svg_renderer, &path)
+            .is_err(),
+        "an unparseable diagram should report an error rather than write a file"
     );
 }

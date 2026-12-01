@@ -1,9 +1,10 @@
 use gpui::{
-    AnyElement, ClipboardItem, Context, CursorStyle, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Styled, Window, div, px,
+    AnyElement, ClipboardItem, Context, CursorStyle, Hsla, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Styled, Window, div, px,
 };
+use workspace::searchable::SearchEvent;
 
-use super::pdf_renderer::{self, LinkTarget};
+use super::pdf_renderer::{self, LinkTarget, TextGlyph};
 use super::{CopyDocumentText, PdfViewer, TextPosition};
 
 impl PdfViewer {
@@ -107,6 +108,11 @@ impl PdfViewer {
                 .ok();
             }
             log::debug!("pdf_viewer: text extraction channel closed, all pages done");
+            // A search run while pages were still arriving saw only some of
+            // them. Emitted here rather than when every page is stored, since
+            // a page that fails to extract is never stored.
+            this.update(cx, |_, cx| cx.emit(SearchEvent::MatchesInvalidated))
+                .ok();
         });
     }
 
@@ -121,41 +127,9 @@ impl PdfViewer {
             return;
         }
 
-        if let (Some(start), Some(end)) = (self.selection_start, self.selection_end) {
-            if start != end {
-                let (start, end) = if start > end {
-                    (end, start)
-                } else {
-                    (start, end)
-                };
-
-                let mut selected_text = String::new();
-                for page_index in start.page..=end.page {
-                    if let Some(layout) = self.text_layouts.get(&page_index) {
-                        let page_start = if page_index == start.page {
-                            start.glyph_index
-                        } else {
-                            0
-                        };
-                        let page_end = if page_index == end.page {
-                            end.glyph_index
-                        } else {
-                            layout.glyphs.len().saturating_sub(1)
-                        };
-                        if !selected_text.is_empty() {
-                            selected_text.push('\n');
-                        }
-                        selected_text.push_str(&layout.selected_text(page_start, page_end));
-                    }
-                }
-                cx.write_to_clipboard(ClipboardItem::new_string(selected_text));
-                log::debug!(
-                    "pdf_viewer: copied selected text (pages {}-{}) to clipboard",
-                    start.page + 1,
-                    end.page + 1
-                );
-                return;
-            }
+        if let Some(selected_text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected_text));
+            return;
         }
 
         if self.text_layouts.len() >= page_count {
@@ -181,6 +155,42 @@ impl PdfViewer {
             );
             self.extract_all_text(cx);
         }
+    }
+
+    /// The selected text as Copy puts it on the clipboard, or `None` when
+    /// nothing is selected.
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        let (start, end) = match (self.selection_start, self.selection_end) {
+            (Some(start), Some(end)) if start != end => {
+                if start > end {
+                    (end, start)
+                } else {
+                    (start, end)
+                }
+            }
+            _ => return None,
+        };
+
+        let mut selected_text = String::new();
+        for page_index in start.page..=end.page {
+            if let Some(layout) = self.text_layouts.get(&page_index) {
+                let page_start = if page_index == start.page {
+                    start.glyph_index
+                } else {
+                    0
+                };
+                let page_end = if page_index == end.page {
+                    end.glyph_index
+                } else {
+                    layout.glyphs.len().saturating_sub(1)
+                };
+                if !selected_text.is_empty() {
+                    selected_text.push('\n');
+                }
+                selected_text.push_str(&layout.selected_text(page_start, page_end));
+            }
+        }
+        Some(selected_text)
     }
 
     /// The page under a window position and the point on it, in PDF units.
@@ -479,40 +489,42 @@ impl PdfViewer {
 
         for glyph_idx in glyph_start..=glyph_end {
             if let Some(glyph) = layout.glyphs.get(glyph_idx) {
-                let display_x = glyph.x * scale;
-                let display_width = glyph.width * scale;
-                let display_height = glyph.font_size * scale;
-                // glyph.y is the baseline; text ascenders extend above it
-                // (smaller Y in top-down coords). Shift up by ~80% of
-                // font_size to cover the main glyph body.
-                let display_y = (glyph.y - glyph.font_size * 0.8) * scale;
-
                 if glyph_idx == glyph_start {
                     log::debug!(
-                        "pdf_viewer: first highlight glyph '{}' — pdf({:.1},{:.1}) display({:.0},{:.0}) size({:.0}x{:.0})",
+                        "pdf_viewer: first highlight glyph '{}' at pdf({:.1},{:.1})",
                         glyph.character,
                         glyph.x,
                         glyph.y,
-                        display_x,
-                        display_y,
-                        display_width,
-                        display_height,
                     );
                 }
-
-                highlights.push(
-                    div()
-                        .absolute()
-                        .left(px(display_x))
-                        .top(px(display_y))
-                        .w(px(display_width))
-                        .h(px(display_height))
-                        .bg(gpui::rgba(0x3584e430))
-                        .into_any_element(),
-                );
+                highlights.push(Self::glyph_highlight(
+                    glyph,
+                    scale,
+                    gpui::rgba(0x3584e430).into(),
+                ));
             }
         }
 
         highlights
+    }
+
+    /// A box over one glyph, `scale` display pixels per PDF point, shared by
+    /// selection and search so the two always cover the same area.
+    pub(crate) fn glyph_highlight(glyph: &TextGlyph, scale: f32, color: Hsla) -> AnyElement {
+        let display_x = glyph.x * scale;
+        let display_width = glyph.width * scale;
+        let display_height = glyph.font_size * scale;
+        // glyph.y is the baseline; text ascenders extend above it
+        // (smaller Y in top-down coords). Shift up by ~80% of
+        // font_size to cover the main glyph body.
+        let display_y = (glyph.y - glyph.font_size * 0.8) * scale;
+        div()
+            .absolute()
+            .left(px(display_x))
+            .top(px(display_y))
+            .w(px(display_width))
+            .h(px(display_height))
+            .bg(color)
+            .into_any_element()
     }
 }
