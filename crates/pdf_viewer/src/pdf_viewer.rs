@@ -9,12 +9,14 @@
 
 mod pdf_item;
 mod pdf_renderer;
+mod search;
 mod selection;
 mod toolbar;
 
 use hayro::vello_cpu::color::palette::css::WHITE;
 
 pub use pdf_item::{PdfItem, is_pdf_path};
+pub use search::PdfSearchMatch;
 pub use toolbar::PdfViewToolbarControls;
 
 use std::cell::RefCell;
@@ -41,6 +43,7 @@ use workspace::{
     Pane, ToolbarItemLocation, WorkspaceId,
     invalid_item_view::InvalidItemView,
     item::{HighlightedText, Item, ProjectItem, TabContentParams},
+    searchable::{SearchEvent, SearchableItemHandle},
 };
 
 use pdf_renderer::{PageDimensions, PageTextLayout, PdfMetadata};
@@ -153,6 +156,10 @@ pub struct PdfViewer {
     /// The link (page, index into that page's links) the left button went
     /// down on. A link opens only when the button comes back up on it too.
     pressed_link: Option<(usize, usize)>,
+    /// Find-in-document matches in document order, as the search bar last
+    /// handed them over, and which of them is active.
+    search_matches: Vec<PdfSearchMatch>,
+    active_search_match: Option<usize>,
     /// The page number in the status bar, editable to jump to a page.
     page_input: Entity<Editor>,
     /// The page last written into `page_input`. `None` makes the next frame
@@ -295,6 +302,8 @@ impl PdfViewer {
             selection_end: None,
             is_selecting: false,
             pressed_link: None,
+            search_matches: Vec::new(),
+            active_search_match: None,
             page_input,
             shown_page: None,
             _page_input_subscription: page_input_subscription,
@@ -328,6 +337,9 @@ impl PdfViewer {
         self.text_layouts.clear();
         self.selection_start = None;
         self.selection_end = None;
+        // A typeset preview recompiles while the search bar is open, and the
+        // bar's matches point at glyphs of the document being replaced.
+        self.invalidate_search_matches(cx);
         self.load_metadata(cx);
         cx.notify();
     }
@@ -941,6 +953,7 @@ impl PdfViewer {
         index: usize,
         dimensions: &PageDimensions,
         container_width: f32,
+        in_view: bool,
         cx: &App,
     ) -> AnyElement {
         let fit_scale = if dimensions.width > 0.0 {
@@ -975,6 +988,13 @@ impl PdfViewer {
                 .into_any_element()
         };
 
+        // Every page is built each frame, so a common word's matches across
+        // a long document would otherwise cost an element per glyph per frame.
+        let search_highlights = if in_view {
+            self.search_highlights_for_page(index, scale, cx)
+        } else {
+            Vec::new()
+        };
         let highlights = self.selection_highlights_for_page(index, fit_scale);
         let link_areas = self.link_areas_for_page(index, scale);
 
@@ -1004,6 +1024,7 @@ impl PdfViewer {
                 .left_0()
                 .size_full(),
             )
+            .children(search_highlights)
             .children(highlights)
             .children(link_areas)
             // The outline is an overlay rather than a border on this div so
@@ -1144,6 +1165,7 @@ impl PdfViewer {
 
 impl EventEmitter<PdfViewEvent> for PdfViewer {}
 impl EventEmitter<()> for PdfViewer {}
+impl EventEmitter<SearchEvent> for PdfViewer {}
 
 impl Focusable for PdfViewer {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -1208,9 +1230,16 @@ impl Render for PdfViewer {
                 .items_center()
                 .py(px(vertical_gutter));
             self.page_bounds.borrow_mut().clear();
+            let pages_in_view = self
+                .buffered_range(self.visible_page_range(viewport_h, f32::from(bounds.size.width)));
             for (index, dim) in dimensions.iter().enumerate() {
-                pages_column =
-                    pages_column.child(self.render_page_element(index, dim, container_width, cx));
+                pages_column = pages_column.child(self.render_page_element(
+                    index,
+                    dim,
+                    container_width,
+                    pages_in_view.contains(&index),
+                    cx,
+                ));
             }
 
             if self.pan_x != px(0.0) {
@@ -1502,6 +1531,8 @@ impl Item for PdfViewer {
                 selection_end: None,
                 is_selecting: false,
                 pressed_link: None,
+                search_matches: Vec::new(),
+                active_search_match: None,
                 page_input,
                 shown_page: None,
                 _page_input_subscription: page_input_subscription,
@@ -1511,6 +1542,14 @@ impl Item for PdfViewer {
 
     fn buffer_kind(&self, _cx: &App) -> workspace::item::ItemBufferKind {
         workspace::item::ItemBufferKind::Singleton
+    }
+
+    fn as_searchable(
+        &self,
+        handle: &Entity<Self>,
+        _cx: &App,
+    ) -> Option<Box<dyn SearchableItemHandle>> {
+        Some(Box::new(handle.clone()))
     }
 }
 
@@ -2600,5 +2639,287 @@ mod navigation_tests {
             "the point halfway down page 5 should sit where a page top would"
         );
         assert_eq!(cx.opened_url(), None);
+    }
+
+    /// A document with one line of text per page, Helvetica 12pt, an inch
+    /// from the top-left corner.
+    fn text_pdf(pages: &[&str]) -> String {
+        let page_count = pages.len();
+        let kids = (0..page_count)
+            .map(|index| format!("{} 0 R", 4 + 2 * index))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        for (index, text) in pages.iter().enumerate() {
+            let content = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> >> >>",
+                5 + 2 * index
+            ));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ));
+        }
+
+        let mut pdf = "%PDF-1.7\n".to_string();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+        }
+        let xref_offset = pdf.len();
+        pdf.push_str(&format!(
+            "xref\n0 {}\n0000000000 65535 f \n",
+            objects.len() + 1
+        ));
+        for offset in offsets {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        pdf
+    }
+
+    /// Text is extracted on a thread of its own, which the test executor
+    /// does not drive, so wait on real time for `done`.
+    fn wait_until(
+        viewer: &Entity<PdfViewer>,
+        cx: &mut VisualTestContext,
+        done: impl Fn(&PdfViewer) -> bool,
+    ) {
+        for _ in 0..2000 {
+            cx.run_until_parked();
+            if viewer.read_with(cx, |viewer, _| done(viewer)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting on the text extractor");
+    }
+
+    fn find_query(text: &str) -> Arc<project::search::SearchQuery> {
+        Arc::new(
+            project::search::SearchQuery::text(
+                text,
+                false,
+                false,
+                false,
+                util::paths::PathMatcher::default(),
+                util::paths::PathMatcher::default(),
+                false,
+                None,
+            )
+            .expect("a valid query"),
+        )
+    }
+
+    /// The text of the glyphs a match covers, read back from the page.
+    fn matched_text(
+        viewer: &Entity<PdfViewer>,
+        search_match: &PdfSearchMatch,
+        cx: &mut VisualTestContext,
+    ) -> String {
+        viewer.read_with(cx, |viewer, _| {
+            let (page, glyphs) = search_match.location();
+            viewer.text_layouts[&page].glyphs[glyphs]
+                .iter()
+                .map(|glyph| glyph.character.as_str())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn find_reaches_every_page_and_scrolls_to_the_active_match(cx: &mut TestAppContext) {
+        use workspace::searchable::{SearchToken, SearchableItem as _};
+
+        let mut pages = vec!["hay"; 10];
+        pages[2] = "a needle here";
+        pages[7] = "another needle";
+        let (viewer, cx, _dir) = open_viewer_on(text_pdf(&pages), cx).await;
+        wait_until(&viewer, cx, |viewer| viewer.text_layouts.len() == 10);
+
+        let find = viewer.update_in(cx, |viewer, window, cx| {
+            viewer.find_matches(find_query("NEEDLE"), window, cx)
+        });
+        let matches = find.await;
+        let locations: Vec<usize> = matches
+            .iter()
+            .map(|search_match| search_match.location().0)
+            .collect();
+        assert_eq!(locations, [2, 7], "one match per page, in page order");
+        for search_match in &matches {
+            assert_eq!(matched_text(&viewer, search_match, cx), "needle");
+        }
+
+        viewer.update_in(cx, |viewer, window, cx| {
+            viewer.update_matches(&matches, Some(1), SearchToken::default(), window, cx);
+            viewer.activate_match(1, &matches, SearchToken::default(), window, cx);
+        });
+        redraw(&viewer, cx);
+
+        let (page, glyphs) = matches[1].location();
+        let glyph = viewer.read_with(cx, |viewer, _| {
+            viewer.text_layouts[&page].glyphs[glyphs.start].clone()
+        });
+        let match_point = window_point_of(&viewer, (page, glyph.x, glyph.y), cx);
+        let view = viewer.read_with(cx, |viewer, _| viewer.scroll_handle.bounds());
+        assert!(
+            view.contains(&match_point),
+            "the active match at {match_point:?} should be in view {view:?}"
+        );
+        assert_eq!(
+            viewer.read_with(cx, |viewer, _| viewer.active_search_match),
+            Some(1)
+        );
+    }
+
+    /// A typeset preview rewrites the PDF while the search bar is open, and
+    /// the bar holds glyph ranges into the old text.
+    #[gpui::test]
+    async fn reloading_the_document_invalidates_matches(cx: &mut TestAppContext) {
+        use workspace::searchable::{SearchToken, SearchableItem as _};
+
+        let (viewer, cx, _dir) = open_viewer_on(text_pdf(&["needle", "needle"]), cx).await;
+        wait_until(&viewer, cx, |viewer| viewer.text_layouts.len() == 2);
+
+        let invalidations = Rc::new(RefCell::new(0));
+        cx.update(|_, cx| {
+            let invalidations = invalidations.clone();
+            cx.subscribe(&viewer, move |_, event: &SearchEvent, _| {
+                if matches!(event, SearchEvent::MatchesInvalidated) {
+                    *invalidations.borrow_mut() += 1;
+                }
+            })
+            .detach();
+        });
+        let find = viewer.update_in(cx, |viewer, window, cx| {
+            viewer.find_matches(find_query("needle"), window, cx)
+        });
+        let matches = find.await;
+        assert_eq!(matches.len(), 2);
+        viewer.update_in(cx, |viewer, window, cx| {
+            viewer.update_matches(&matches, Some(0), SearchToken::default(), window, cx);
+        });
+
+        viewer.update(cx, |viewer, cx| viewer.reload_document(cx));
+        viewer.read_with(cx, |viewer, _| {
+            assert!(viewer.search_matches.is_empty());
+            assert_eq!(viewer.active_search_match, None);
+        });
+        assert_eq!(
+            *invalidations.borrow(),
+            1,
+            "the reload asks for a new search"
+        );
+
+        // And again once the new text is in, so a search run against the
+        // half-extracted document is redone over all of it.
+        let invalidations_after_reload = invalidations.clone();
+        wait_until(&viewer, cx, move |viewer| {
+            viewer.text_layouts.len() == 2 && *invalidations_after_reload.borrow() >= 2
+        });
+    }
+
+    /// Drives the real search bar, which keeps its own active index and
+    /// hands it to the viewer, so stepping and re-searching are checked as a
+    /// reader sees them rather than through the trait alone.
+    #[gpui::test]
+    async fn the_search_bar_steps_through_matches_and_keeps_its_place(cx: &mut TestAppContext) {
+        use ::search::buffer_search::BufferSearchBar;
+        use workspace::ToolbarItemView as _;
+        use workspace::searchable::Direction;
+
+        let (viewer, cx, _dir) =
+            open_viewer_on(text_pdf(&["needle needle needle", "hay", "needle"]), cx).await;
+        wait_until(&viewer, cx, |viewer| viewer.text_layouts.len() == 3);
+        cx.update(|_, cx| {
+            editor::init(cx);
+            ::search::init(cx);
+        });
+        let search_bar = cx.update(|window, cx| {
+            cx.new(|cx| {
+                let mut search_bar = BufferSearchBar::new(None, window, cx);
+                search_bar.set_active_pane_item(Some(&viewer), window, cx);
+                search_bar.show(window, cx);
+                search_bar
+            })
+        });
+        let active = |cx: &mut VisualTestContext| {
+            viewer.read_with(cx, |viewer, _| {
+                (viewer.search_matches.len(), viewer.active_search_match)
+            })
+        };
+
+        let searched = search_bar.update_in(cx, |search_bar, window, cx| {
+            search_bar.search("needle", None, true, window, cx)
+        });
+        searched.await.expect("the search completes");
+        cx.run_until_parked();
+        assert_eq!(active(cx), (4, Some(0)));
+
+        for _ in 0..2 {
+            search_bar.update_in(cx, |search_bar, window, cx| {
+                search_bar.select_match(Direction::Next, 1, window, cx)
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(active(cx), (4, Some(2)));
+
+        // The third match shares its line with the first two; searching
+        // again must stay on it, as the editor stays at its cursor.
+        let searched = search_bar.update_in(cx, |search_bar, window, cx| {
+            search_bar.search(
+                "needle",
+                Some(::search::SearchOptions::CASE_SENSITIVE),
+                true,
+                window,
+                cx,
+            )
+        });
+        searched.await.expect("the search completes");
+        cx.run_until_parked();
+        assert_eq!(active(cx), (4, Some(2)));
+
+        search_bar.update_in(cx, |search_bar, window, cx| {
+            search_bar.select_match(Direction::Next, 1, window, cx)
+        });
+        redraw(&viewer, cx);
+        assert_eq!(active(cx), (4, Some(3)));
+        let view = viewer.read_with(cx, |viewer, _| viewer.scroll_handle.bounds());
+        let glyph = viewer.read_with(cx, |viewer, _| viewer.text_layouts[&2].glyphs[0].clone());
+        let match_point = window_point_of(&viewer, (2, glyph.x, glyph.y), cx);
+        assert!(
+            view.contains(&match_point),
+            "stepping to the match on the last page should bring it into view"
+        );
+    }
+
+    #[gpui::test]
+    async fn find_shortcut_opens_the_search_bar(cx: &mut TestAppContext) {
+        let (viewer, cx, _dir) = open_viewer_on(text_pdf(&["text"]), cx).await;
+        bind_default_keymap(cx);
+        let deployed = Rc::new(RefCell::new(false));
+        cx.update(|_, cx| {
+            let deployed = deployed.clone();
+            cx.on_action(move |_: &zed_actions::buffer_search::Deploy, _| {
+                *deployed.borrow_mut() = true;
+            });
+        });
+
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+        press(find, &viewer, cx);
+        assert!(*deployed.borrow(), "{find} should open the search bar");
     }
 }
