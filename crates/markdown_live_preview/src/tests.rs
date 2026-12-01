@@ -2012,6 +2012,29 @@ async fn test_clicking_a_link_in_a_table_cell_opens_it(cx: &mut TestAppContext) 
         editing_a_cell(&note, cx),
         "a press on plain text opens the cell editor"
     );
+
+    // So does a press beside the label of a cell holding only a link.
+    note.update(cx, |editor, cx| {
+        commit_active_cell(editor, cx);
+    });
+    cx.run_until_parked();
+    assert!(!editing_a_cell(&note, cx));
+    let cell = cx
+        .debug_bounds("mdlp-cell-0-0")
+        .expect("the cell is rendered");
+    let beside_label = gpui::point(
+        cell.origin.x + cell.size.width - gpui::px(12.),
+        cell.origin.y + cell.size.height / 2.,
+    );
+    cx.simulate_mouse_move(beside_label, None, Modifiers::none());
+    cx.simulate_mouse_down(beside_label, gpui::MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(beside_label, gpui::MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(active_file(cx).as_deref(), Some("Note.md"));
+    assert!(
+        editing_a_cell(&note, cx),
+        "a press beside a link opens the cell editor"
+    );
 }
 
 #[test]
