@@ -2252,7 +2252,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     let start = range.start.to_offset(&snapshot);
                     let end = range.end.to_offset(&snapshot);
                     let text: String = snapshot.text_for_range(start..end).collect();
-                    let text = wikilink_cell_text(text.trim()).into_owned();
+                    let text = wikilink_link_text(text.trim()).into_owned();
                     split_cell_math(&text)
                         .into_iter()
                         .map(|piece| match piece {
@@ -2348,7 +2348,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 let body = match &state {
                     EmbedState::Ready { body, .. } => Some(cx.new(|cx| {
                         Markdown::new_with_options(
-                            SharedString::from(wikilink_display_text(body).into_owned()),
+                            SharedString::from(wikilink_link_text(body).into_owned()),
                             language_registry.clone(),
                             None,
                             markdown::MarkdownOptions {
@@ -2385,7 +2385,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 // crate, which has no wikilink syntax — so `[[Note]]` would
                 // otherwise reach the screen with its brackets on.
                 let body_source = callout_body(&source);
-                let body_source = wikilink_display_text(&body_source).into_owned();
+                let body_source = wikilink_link_text(&body_source).into_owned();
                 let body = (!collapsed && !body_source.trim().is_empty()).then(|| {
                     cx.new(|cx| {
                         Markdown::new_with_options(
@@ -2729,6 +2729,7 @@ enum EmbedState {
     Ready {
         body: SharedString,
         path: ProjectPath,
+        absolute: PathBuf,
     },
 }
 
@@ -2759,9 +2760,14 @@ fn embed_state(
         return match entry {
             EmbedEntry::Pending => EmbedState::Loading,
             EmbedEntry::Missing => EmbedState::Missing,
-            EmbedEntry::Ready { body, path, .. } => EmbedState::Ready {
+            EmbedEntry::Ready {
+                body,
+                path,
+                absolute,
+            } => EmbedState::Ready {
                 body: body.clone(),
                 path: path.clone(),
+                absolute: absolute.clone(),
             },
         };
     }
@@ -3804,24 +3810,19 @@ fn code_span_ranges(text: &str) -> Vec<Range<usize>> {
     spans
 }
 
-/// Wikilinks are concealed on the buffer text by `scan_wikilinks`, but a table
-/// cell is a replace block rendered from extracted text by the markdown crate,
-/// which has no wikilink support — so the raw `[[..]]` would reach the screen.
-/// Rewrite them to the same display text concealment shows. Embeds (`![[..]]`)
-/// and code spans are left raw, matching `scan_wikilinks`.
-fn wikilink_display_text(text: &str) -> Cow<'_, str> {
-    replace_wikilinks(text, |_, display| display.to_string())
-}
+/// The destination scheme a wikilink in a block widget's markdown (a table
+/// cell, a callout, an embed) is rewritten to, so the widget's link click can
+/// tell it from a markdown link and open the note by name, as clicking a
+/// wikilink in the body does.
+const RENDERED_WIKILINK_SCHEME: &str = "suzuri-wikilink:";
 
-/// The destination scheme a table cell's wikilink is rewritten to, so the
-/// cell's link click can tell it from a markdown link and open the note by
-/// name, as clicking a wikilink in the body does.
-const CELL_WIKILINK_SCHEME: &str = "suzuri-wikilink:";
-
-/// Like `wikilink_display_text`, but each wikilink becomes a markdown link
-/// the cell can open. A target or label that markdown link syntax cannot
-/// carry falls back to the plain display text.
-fn wikilink_cell_text(text: &str) -> Cow<'_, str> {
+/// Wikilinks are concealed on the buffer text by `scan_wikilinks`, but a
+/// table cell, callout body, or embed is rendered by the markdown crate,
+/// which has no wikilink support, so the raw `[[..]]` would reach the screen.
+/// Rewrite each to a markdown link labeled with the text concealment shows,
+/// which the widget can open. A target or label that markdown link syntax
+/// cannot carry falls back to the plain display text.
+fn wikilink_link_text(text: &str) -> Cow<'_, str> {
     replace_wikilinks(text, |inner, display| {
         let target = match inner.find('|') {
             // Inside a pipe table the alias pipe is escaped as `\|`.
@@ -3836,7 +3837,7 @@ fn wikilink_cell_text(text: &str) -> Cow<'_, str> {
         {
             return display.to_string();
         }
-        format!("[{display}](<{CELL_WIKILINK_SCHEME}{target}>)")
+        format!("[{display}](<{RENDERED_WIKILINK_SCHEME}{target}>)")
     })
 }
 
@@ -5292,7 +5293,9 @@ fn render_table_block(
             let editor = editor.clone();
             let text_pressed = text_pressed.clone();
             MarkdownElement::new(markdown.clone(), style.clone())
-                .on_url_click(move |url, window, cx| open_cell_link(&editor, &url, window, cx))
+                .on_url_click(move |url, window, cx| {
+                    open_rendered_link(&editor, &url, None, window, cx)
+                })
                 // Reported only for a press off any link. Blocking it keeps
                 // the markdown from taking focus for a selection; the cell's
                 // own press handler opens the cell editor instead.
@@ -6991,16 +6994,42 @@ fn render_rule_block(
     })
 }
 
-fn open_cell_link(
+/// Opens a link clicked in markdown that a block widget renders: a table
+/// cell, a callout body, or an embedded note. `source_note` is the absolute
+/// path of the note that markdown came from when it is not the editor's own,
+/// as for an embed, so its relative links resolve where its author wrote them.
+fn open_rendered_link(
     editor: &WeakEntity<Editor>,
     destination: &str,
+    source_note: Option<&Path>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    match destination.strip_prefix(CELL_WIKILINK_SCHEME) {
-        Some(target) => open_wikilink(editor, target, window, cx),
-        None => open_markdown_link(editor, destination, window, cx),
+    if let Some(target) = destination.strip_prefix(RENDERED_WIKILINK_SCHEME) {
+        open_wikilink(editor, target, window, cx);
+        return;
     }
+    let Some(source_note) = source_note else {
+        open_markdown_link(editor, destination, window, cx);
+        return;
+    };
+    // `[text](#heading)` in an embed names a heading of the embedded note,
+    // not of the note embedding it.
+    let destination = destination.trim();
+    let destination = match (destination.starts_with('#'), source_note.file_name()) {
+        (true, Some(file_name)) => format!(
+            "{}{destination}",
+            urlencoding::encode(&file_name.to_string_lossy())
+        ),
+        _ => destination.to_string(),
+    };
+    open_markdown_link_from(
+        editor,
+        &destination,
+        source_note.parent().map(Path::to_path_buf),
+        window,
+        cx,
+    );
 }
 
 fn open_link(
@@ -7025,6 +7054,18 @@ fn open_link(
 fn open_markdown_link(
     editor: &WeakEntity<Editor>,
     destination: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_markdown_link_from(editor, destination, None, window, cx);
+}
+
+/// `open_markdown_link`, resolving a relative path against `base_directory`
+/// instead of the editor's note when one is given.
+fn open_markdown_link_from(
+    editor: &WeakEntity<Editor>,
+    destination: &str,
+    base_directory: Option<PathBuf>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -7065,7 +7106,9 @@ fn open_markdown_link(
     let Some((workspace, project, source_directory)) = editor
         .read_with(cx, |editor, cx| {
             let project = editor.project()?.clone();
-            let source_directory = if project.read(cx).is_via_remote_server() {
+            let source_directory = if let Some(base_directory) = base_directory {
+                Some(base_directory)
+            } else if project.read(cx).is_via_remote_server() {
                 editor.buffer().read(cx).as_singleton().and_then(|buffer| {
                     let file = buffer.read(cx).file()?;
                     let source_path = file.file_system_abs_path(cx)?;
@@ -7349,6 +7392,11 @@ fn render_embed_block(
         };
         let source_click_editor = editor.clone();
         let source_range = range.clone();
+        let link_editor = editor.clone();
+        let source_note = match &state {
+            EmbedState::Ready { absolute, .. } => Some(absolute.clone()),
+            EmbedState::Loading | EmbedState::Missing => None,
+        };
 
         div()
             .pl(gutter_width)
@@ -7408,6 +7456,15 @@ fn render_embed_block(
                     .map(|this| match (&state, body) {
                         (EmbedState::Ready { .. }, Some(body)) => this.child(
                             MarkdownElement::new(body, style)
+                                .on_url_click(move |url, window, cx| {
+                                    open_rendered_link(
+                                        &link_editor,
+                                        &url,
+                                        source_note.as_deref(),
+                                        window,
+                                        cx,
+                                    )
+                                })
                                 .image_resolver(move |destination, _cx| {
                                     resolve_image_source(
                                         destination,
@@ -7482,6 +7539,7 @@ fn render_callout_block(
         let toggle_range = range.clone();
         let source_click_editor = editor.clone();
         let source_range = range.clone();
+        let link_editor = editor.clone();
 
         div()
             .pl(gutter_width)
@@ -7543,6 +7601,9 @@ fn render_callout_block(
                     .when_some(body, |this, body| {
                         this.child(
                             MarkdownElement::new(body, style)
+                                .on_url_click(move |url, window, cx| {
+                                    open_rendered_link(&link_editor, &url, None, window, cx)
+                                })
                                 .image_resolver(move |destination, _cx| {
                                     resolve_image_source(
                                         destination,
