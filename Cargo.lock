@@ -13341,6 +13341,7 @@ dependencies = [
  "release_channel",
  "remote",
  "remote_server",
+ "search",
  "semver",
  "serde",
  "serde_json",

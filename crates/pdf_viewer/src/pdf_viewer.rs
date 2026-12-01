@@ -2828,6 +2828,80 @@ mod navigation_tests {
         });
     }
 
+    /// Drives the real search bar, which keeps its own active index and
+    /// hands it to the viewer, so stepping and re-searching are checked as a
+    /// reader sees them rather than through the trait alone.
+    #[gpui::test]
+    async fn the_search_bar_steps_through_matches_and_keeps_its_place(cx: &mut TestAppContext) {
+        use ::search::buffer_search::BufferSearchBar;
+        use workspace::ToolbarItemView as _;
+        use workspace::searchable::Direction;
+
+        let (viewer, cx, _dir) =
+            open_viewer_on(text_pdf(&["needle needle needle", "hay", "needle"]), cx).await;
+        wait_until(&viewer, cx, |viewer| viewer.text_layouts.len() == 3);
+        cx.update(|_, cx| {
+            editor::init(cx);
+            ::search::init(cx);
+        });
+        let search_bar = cx.update(|window, cx| {
+            cx.new(|cx| {
+                let mut search_bar = BufferSearchBar::new(None, window, cx);
+                search_bar.set_active_pane_item(Some(&viewer), window, cx);
+                search_bar.show(window, cx);
+                search_bar
+            })
+        });
+        let active = |cx: &mut VisualTestContext| {
+            viewer.read_with(cx, |viewer, _| {
+                (viewer.search_matches.len(), viewer.active_search_match)
+            })
+        };
+
+        let searched = search_bar.update_in(cx, |search_bar, window, cx| {
+            search_bar.search("needle", None, true, window, cx)
+        });
+        searched.await.expect("the search completes");
+        cx.run_until_parked();
+        assert_eq!(active(cx), (4, Some(0)));
+
+        for _ in 0..2 {
+            search_bar.update_in(cx, |search_bar, window, cx| {
+                search_bar.select_match(Direction::Next, 1, window, cx)
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(active(cx), (4, Some(2)));
+
+        // The third match shares its line with the first two; searching
+        // again must stay on it, as the editor stays at its cursor.
+        let searched = search_bar.update_in(cx, |search_bar, window, cx| {
+            search_bar.search(
+                "needle",
+                Some(::search::SearchOptions::CASE_SENSITIVE),
+                true,
+                window,
+                cx,
+            )
+        });
+        searched.await.expect("the search completes");
+        cx.run_until_parked();
+        assert_eq!(active(cx), (4, Some(2)));
+
+        search_bar.update_in(cx, |search_bar, window, cx| {
+            search_bar.select_match(Direction::Next, 1, window, cx)
+        });
+        redraw(&viewer, cx);
+        assert_eq!(active(cx), (4, Some(3)));
+        let view = viewer.read_with(cx, |viewer, _| viewer.scroll_handle.bounds());
+        let glyph = viewer.read_with(cx, |viewer, _| viewer.text_layouts[&2].glyphs[0].clone());
+        let match_point = window_point_of(&viewer, (2, glyph.x, glyph.y), cx);
+        assert!(
+            view.contains(&match_point),
+            "stepping to the match on the last page should bring it into view"
+        );
+    }
+
     #[gpui::test]
     async fn find_shortcut_opens_the_search_bar(cx: &mut TestAppContext) {
         let (viewer, cx, _dir) = open_viewer_on(text_pdf(&["text"]), cx).await;

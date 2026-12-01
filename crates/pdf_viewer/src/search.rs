@@ -282,13 +282,30 @@ impl SearchableItem for PdfViewer {
             return None;
         }
         // Like the editor searching from its cursor: from the active match,
-        // or else from the top of the view.
-        let viewport_width: f32 = self.scroll_handle.bounds().size.width.into();
-        let current = self
+        // compared by glyph so matches sharing a line stay apart, or else
+        // from the top of the view.
+        if let Some(active) = self
             .active_search_match
             .and_then(|index| self.search_matches.get(index))
-            .and_then(|search_match| self.search_match_position(search_match))
-            .or_else(|| self.reading_position(Self::page_fit_width(viewport_width)))
+        {
+            let current = (active.page, active.glyphs.start);
+            let start =
+                |search_match: &PdfSearchMatch| (search_match.page, search_match.glyphs.start);
+            return match direction {
+                Direction::Next => matches
+                    .iter()
+                    .position(|search_match| start(search_match) >= current)
+                    .or(Some(0)),
+                Direction::Prev => matches
+                    .iter()
+                    .rposition(|search_match| start(search_match) <= current)
+                    .or(Some(matches.len() - 1)),
+            };
+        }
+
+        let viewport_width: f32 = self.scroll_handle.bounds().size.width.into();
+        let current = self
+            .reading_position(Self::page_fit_width(viewport_width))
             .unwrap_or((0, 0.0));
         let position = |search_match: &PdfSearchMatch| {
             self.search_match_position(search_match)
