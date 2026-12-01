@@ -3849,6 +3849,7 @@ async fn test_callouts_render_as_callout_blocks(cx: &mut TestAppContext) {
                 kind: CalloutKind::Warning,
                 title,
                 collapse: None,
+                syntax: CalloutSyntax::Quote,
             } if title == "Careful"
         ),
         "expected a warning callout"
@@ -4712,6 +4713,267 @@ async fn test_cross_reference_shaped_keys_stay_citations_outside_quarto(cx: &mut
             "@tbl-a",
             "@tbl-b"
         ]
+    );
+}
+
+/// Everything Quarto-specific below, as one document. It opens with a plain
+/// line so the cursor, parked at the start, touches none of it.
+const QUARTO_SYNTAX: &str = "\
+Intro line.
+
+## Methods {#sec-methods}
+
+::: {.callout-note title=\"Read first\"}
+A note body.
+:::
+
+::: {.callout-tip}
+## Lifted title
+
+A tip body.
+:::
+
+::: callout-important
+Important body.
+:::
+
+::: {.callout-caution collapse=\"true\"}
+Folded body.
+:::
+
+::: {.column-margin}
+::: {.callout-warning}
+Nested in a plain div.
+:::
+:::
+
+```markdown
+::: {.callout-note}
+Inside a code block.
+:::
+```
+
+| Stone | Ratio |
+|-------|-------|
+| Duan  | 0.82  |
+
+: Grinding ratios {#tbl-ratios}
+
+See [the stone]{.smallcaps} and $\\frac{a}{b}$, {not attributes}, {#id} mid-line.
+
+::: {.callout-note}
+Never closed.
+";
+
+fn callouts(
+    editor: &Entity<Editor>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<(CalloutKind, String, Option<bool>, CalloutSyntax)> {
+    editor.update(cx, |editor, cx| {
+        extract_markers(editor, cx)
+            .expect("markdown buffer should produce markers")
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockRenderKind::Callout {
+                    kind,
+                    title,
+                    collapse,
+                    syntax,
+                } => Some((*kind, title.clone(), *collapse, *syntax)),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Quarto's `::: {.callout-*}` fenced divs render as callout cards, with
+/// Quarto's own title rules and colors. Fences inside a code block, a div
+/// that is not a callout, and a callout never closed stay as written.
+#[gpui::test]
+async fn test_quarto_callouts_render_as_callout_cards(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) =
+        markdown_vault_test_context(cx, &[("Paper.qmd", QUARTO_SYNTAX)], "Paper.qmd").await;
+    cx.run_until_parked();
+
+    let div = |title_from_heading| CalloutSyntax::QuartoDiv { title_from_heading };
+    assert_eq!(
+        callouts(&editor, cx),
+        vec![
+            (
+                CalloutKind::Note,
+                "Read first".to_string(),
+                None,
+                div(false)
+            ),
+            (
+                CalloutKind::Tip,
+                "Lifted title".to_string(),
+                None,
+                div(true)
+            ),
+            (
+                CalloutKind::Danger,
+                "Important".to_string(),
+                None,
+                div(false)
+            ),
+            (
+                CalloutKind::Warning,
+                "Caution".to_string(),
+                Some(true),
+                div(false)
+            ),
+            (
+                CalloutKind::Warning,
+                "Warning".to_string(),
+                None,
+                div(false)
+            ),
+        ]
+    );
+}
+
+/// The same text in a plain note renders exactly as before: Pandoc's fenced
+/// divs and attribute blocks are not Markdown, so `.md` keeps them as text.
+#[gpui::test]
+async fn test_quarto_syntax_stays_text_in_a_plain_note(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) =
+        markdown_vault_test_context(cx, &[("Note.md", QUARTO_SYNTAX)], "Note.md").await;
+    cx.run_until_parked();
+
+    assert_eq!(callouts(&editor, cx), Vec::new());
+    let display = editor.update(cx, |editor, cx| editor.display_text(cx));
+    for attribute in [
+        "{#sec-methods}",
+        "{#tbl-ratios}",
+        "{.smallcaps}",
+        "::: {.callout-tip}",
+    ] {
+        assert!(
+            display.contains(attribute),
+            "{attribute} missing from:\n{display}"
+        );
+    }
+}
+
+/// Attribute blocks are hidden in a Quarto document, each revealed when the
+/// cursor touches it; braces that are not attributes stay.
+#[gpui::test]
+async fn test_quarto_attributes_hide_until_touched(cx: &mut TestAppContext) {
+    let (editor, _fs, cx) =
+        markdown_vault_test_context(cx, &[("Paper.qmd", QUARTO_SYNTAX)], "Paper.qmd").await;
+    cx.run_until_parked();
+
+    let display = editor.update(cx, |editor, cx| {
+        editor.display_text(cx).replace('\u{200b}', "")
+    });
+    for hidden in ["{#sec-methods}", "{#tbl-ratios}", "{.smallcaps}"] {
+        assert!(
+            !display.contains(hidden),
+            "{hidden} still shown in:\n{display}"
+        );
+    }
+    assert!(
+        display.contains("Methods\n"),
+        "the heading keeps its text:\n{display}"
+    );
+    assert!(display.contains(": Grinding ratios\n"), "{display}");
+    for kept in ["{not attributes}", "{#id} mid-line", "::: {.column-margin}"] {
+        assert!(display.contains(kept), "{kept} was hidden:\n{display}");
+    }
+
+    // Touching the heading's attribute reveals it, as other syntax reveals.
+    editor.update_in(cx, |editor, window, cx| {
+        let offset = QUARTO_SYNTAX
+            .find("{#sec-methods}")
+            .expect("fixture has the heading");
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([MultiBufferOffset(offset + 2)..MultiBufferOffset(offset + 2)])
+        });
+    });
+    cx.run_until_parked();
+    let display = editor.update(cx, |editor, cx| {
+        editor.display_text(cx).replace('\u{200b}', "")
+    });
+    assert!(display.contains("{#sec-methods}"), "{display}");
+}
+
+#[test]
+fn test_quarto_div_openers() {
+    let callout = |kind, name: &str, title: Option<&str>, collapse| {
+        Some(Some(QuartoCallout {
+            kind,
+            name: name.to_string(),
+            title: title.map(str::to_string),
+            collapse,
+        }))
+    };
+    assert_eq!(
+        parse_quarto_div_opener("::: {.callout-note}"),
+        callout(CalloutKind::Note, "note", None, None)
+    );
+    assert_eq!(
+        parse_quarto_div_opener(
+            ":::: {#c1 .callout-warning title='Two words' collapse=false} ::::"
+        ),
+        callout(
+            CalloutKind::Warning,
+            "warning",
+            Some("Two words"),
+            Some(false)
+        )
+    );
+    assert_eq!(
+        parse_quarto_div_opener("::: callout-tip"),
+        callout(CalloutKind::Tip, "tip", None, None)
+    );
+    assert_eq!(parse_quarto_div_opener("::: {.column-margin}"), Some(None));
+    assert_eq!(parse_quarto_div_opener(":::"), None, "a closing fence");
+    assert_eq!(
+        parse_quarto_div_opener(":: {.callout-note}"),
+        None,
+        "two colons"
+    );
+    assert_eq!(parse_quarto_div_opener("::: two words"), None);
+    assert_eq!(parse_quarto_div_opener("text ::: {.callout-note}"), None);
+}
+
+#[test]
+fn test_quarto_callout_body() {
+    let source = "::: {.callout-tip}\n## Lifted\n\nBody line.\n:::\n\n[ref]: https://example.com";
+    assert_eq!(
+        quarto_callout_body(source, true),
+        "\nBody line.\n\n[ref]: https://example.com"
+    );
+    assert_eq!(
+        quarto_callout_body(source, false),
+        "## Lifted\n\nBody line.\n\n[ref]: https://example.com"
+    );
+}
+
+#[test]
+fn test_quarto_attribute_spans() {
+    let spans = |text: &str| {
+        quarto_attribute_spans(text)
+            .into_iter()
+            .map(|span| text[span].to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(spans("Methods {#sec-methods}"), vec![" {#sec-methods}"]);
+    assert_eq!(spans(": Caption {#tbl-a}  "), vec![" {#tbl-a}"]);
+    assert_eq!(
+        spans("![A stone](a.png){#fig-a width=50%}"),
+        vec!["{#fig-a width=50%}"]
+    );
+    assert_eq!(spans("[small]{.smallcaps} text"), vec!["{.smallcaps}"]);
+    assert_eq!(spans("Two\nlines {#a}\nthree"), vec![" {#a}"]);
+    assert!(spans("$\\frac{a}{b}$ and x{.5} and \\mathbb{R}").is_empty());
+    assert!(spans("prose {like this} and {#id} mid-line").is_empty());
+    assert!(spans("a {#broken").is_empty());
+    assert!(
+        spans("::: {.column-margin}").is_empty(),
+        "a div fence keeps its attributes"
     );
 }
 
