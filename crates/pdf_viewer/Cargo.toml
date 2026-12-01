@@ -56,3 +56,4 @@ settings = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 theme_settings.workspace = true
 workspace = { workspace = true, features = ["test-support"] }
+zed_actions.workspace = true

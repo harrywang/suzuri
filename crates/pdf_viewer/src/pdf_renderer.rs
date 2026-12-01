@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -119,6 +120,34 @@ pub struct PageTextLayout {
     /// Glyphs sorted in reading order (top-to-bottom, left-to-right).
     pub glyphs: Vec<TextGlyph>,
     pub links: Vec<PageLink>,
+    /// Built once at extraction, so searching never rebuilds the text and
+    /// what search matches is exactly what Copy Document Text copies.
+    pub text: Arc<PageText>,
+}
+
+/// A page's text, as copying produces it, with the glyph each character came
+/// from.
+pub struct PageText {
+    pub text: Arc<str>,
+    /// One entry per glyph that contributed text, ascending in both the byte
+    /// range and the glyph index. Synthetic spaces belong to no glyph.
+    glyph_spans: Vec<(Range<usize>, usize)>,
+}
+
+impl PageText {
+    /// The glyphs whose text overlaps `byte_range` of `text`, end exclusive.
+    /// `None` when the range covers only synthetic spaces.
+    pub fn glyphs_for(&self, byte_range: Range<usize>) -> Option<Range<usize>> {
+        let first = self
+            .glyph_spans
+            .partition_point(|(span, _)| span.end <= byte_range.start);
+        let end = self
+            .glyph_spans
+            .partition_point(|(span, _)| span.start < byte_range.end);
+        let (_, first_glyph) = self.glyph_spans.get(first).filter(|_| first < end)?;
+        let (_, last_glyph) = self.glyph_spans.get(end - 1)?;
+        Some(*first_glyph..last_glyph + 1)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,8 +179,18 @@ impl PageTextLayout {
 }
 
 impl PageTextLayout {
+    /// `glyphs` must already be in reading order.
+    pub fn new(glyphs: Vec<TextGlyph>, links: Vec<PageLink>) -> Self {
+        let text = Arc::new(page_text(&glyphs));
+        Self {
+            glyphs,
+            links,
+            text,
+        }
+    }
+
     pub fn full_text(&self) -> String {
-        self.merge_glyphs(0, self.glyphs.len())
+        self.text.text.to_string()
     }
 
     pub fn selected_text(&self, start_index: usize, end_index: usize) -> String {
@@ -217,55 +256,90 @@ impl PageTextLayout {
     }
 
     fn merge_glyphs(&self, start: usize, end: usize) -> String {
-        if start >= end || start >= self.glyphs.len() {
-            return String::new();
-        }
-        let end = end.min(self.glyphs.len());
-        let slice = &self.glyphs[start..end];
-        let mut result = String::new();
-        let has_structure_tags = slice.iter().any(|g| g.is_block_start);
-
-        for (index, glyph) in slice.iter().enumerate() {
-            if index > 0 {
-                let previous = &slice[index - 1];
-                let size = previous.font_size.max(glyph.font_size).max(1.0);
-                let same_line = (glyph.y - previous.y).abs() / size < SAME_LINE_THRESHOLD;
-
-                if same_line {
-                    // Same line — insert a synthetic space for large
-                    // horizontal gaps (PDFs without explicit space glyphs).
-                    let expected_x = previous.x + previous.width;
-                    let spacing = (glyph.x - expected_x) / size;
-                    if spacing > SPACE_DIST && !result.ends_with(' ') {
-                        result.push(' ');
-                    }
-                } else if has_structure_tags && glyph.is_block_start {
-                    // New block-level element (heading, paragraph, list
-                    // item) — insert a paragraph break.
-                    result.push('\n');
-                } else {
-                    // Different line, no structural signal — soft line
-                    // wrap within a paragraph; join with a space.
-                    if !result.ends_with(' ') {
-                        result.push(' ');
-                    }
-                }
-            }
-
-            // Append the glyph text, collapsing runs of whitespace.
-            for ch in glyph.character.chars() {
-                if ch.is_whitespace() {
-                    if !result.ends_with(' ') && !result.ends_with('\n') {
-                        result.push(' ');
-                    }
-                } else {
-                    result.push(ch);
-                }
-            }
-        }
-
-        result.trim_end().to_string()
+        merge_glyphs(&self.glyphs, start, end, None)
     }
+}
+
+fn page_text(glyphs: &[TextGlyph]) -> PageText {
+    let mut glyph_spans = Vec::new();
+    let text = merge_glyphs(glyphs, 0, glyphs.len(), Some(&mut glyph_spans));
+    PageText {
+        text: text.into(),
+        glyph_spans,
+    }
+}
+
+/// Joins `glyphs[start..end]` into text. With `glyph_spans`, also records
+/// the byte range each glyph's text landed at, so search can map matches back
+/// to glyphs through the same text copying produces.
+fn merge_glyphs(
+    glyphs: &[TextGlyph],
+    start: usize,
+    end: usize,
+    mut glyph_spans: Option<&mut Vec<(Range<usize>, usize)>>,
+) -> String {
+    if start >= end || start >= glyphs.len() {
+        return String::new();
+    }
+    let end = end.min(glyphs.len());
+    let slice = &glyphs[start..end];
+    let mut result = String::new();
+    let has_structure_tags = slice.iter().any(|g| g.is_block_start);
+
+    for (index, glyph) in slice.iter().enumerate() {
+        if index > 0 {
+            let previous = &slice[index - 1];
+            let size = previous.font_size.max(glyph.font_size).max(1.0);
+            let same_line = (glyph.y - previous.y).abs() / size < SAME_LINE_THRESHOLD;
+
+            if same_line {
+                // Same line — insert a synthetic space for large
+                // horizontal gaps (PDFs without explicit space glyphs).
+                let expected_x = previous.x + previous.width;
+                let spacing = (glyph.x - expected_x) / size;
+                if spacing > SPACE_DIST && !result.ends_with(' ') {
+                    result.push(' ');
+                }
+            } else if has_structure_tags && glyph.is_block_start {
+                // New block-level element (heading, paragraph, list
+                // item) — insert a paragraph break.
+                result.push('\n');
+            } else {
+                // Different line, no structural signal — soft line
+                // wrap within a paragraph; join with a space.
+                if !result.ends_with(' ') {
+                    result.push(' ');
+                }
+            }
+        }
+
+        // Append the glyph text, collapsing runs of whitespace.
+        let text_start = result.len();
+        for ch in glyph.character.chars() {
+            if ch.is_whitespace() {
+                if !result.ends_with(' ') && !result.ends_with('\n') {
+                    result.push(' ');
+                }
+            } else {
+                result.push(ch);
+            }
+        }
+        if let Some(glyph_spans) = glyph_spans.as_deref_mut()
+            && result.len() > text_start
+        {
+            glyph_spans.push((text_start..result.len(), start + index));
+        }
+    }
+
+    let trimmed_len = result.trim_end().len();
+    result.truncate(trimmed_len);
+    if let Some(glyph_spans) = glyph_spans {
+        glyph_spans.retain_mut(|(span, _)| {
+            span.end = span.end.min(trimmed_len);
+            span.start < span.end
+        });
+    }
+    result
 }
 
 pub fn extract_page_text(pdf: &Pdf, page_index: usize) -> Result<PageTextLayout> {
@@ -305,7 +379,7 @@ pub fn extract_page_text(pdf: &Pdf, page_index: usize) -> Result<PageTextLayout>
 
     let links = extract_page_links(pdf, page);
 
-    Ok(PageTextLayout { glyphs, links })
+    Ok(PageTextLayout::new(glyphs, links))
 }
 
 fn extract_page_links(pdf: &Pdf, page: &Page<'_>) -> Vec<PageLink> {
