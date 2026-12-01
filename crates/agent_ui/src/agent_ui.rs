@@ -24,6 +24,7 @@ mod model_selector_popover;
 mod profile_selector;
 // SUZURI: "Open Thread in Claude Code" in the agent panel menu.
 mod suzuri_open_in_claude_code;
+mod system_notifications;
 mod terminal_codegen;
 mod terminal_inline_assistant;
 pub mod terminal_thread_metadata_store;
@@ -611,14 +612,6 @@ impl From<ExternalSourcePrompt> for AgentInitialContent {
 pub struct ManageProfiles {
     #[serde(default)]
     pub customize_tools: Option<AgentProfileId>,
-}
-
-impl ManageProfiles {
-    pub fn customize_tools(profile_id: AgentProfileId) -> Self {
-        Self {
-            customize_tools: Some(profile_id),
-        }
-    }
 }
 
 pub(crate) fn humanize_token_count(count: u64) -> String {
