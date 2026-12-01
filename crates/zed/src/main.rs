@@ -506,6 +506,15 @@ fn main() {
         // SUZURI: must follow the release channel and precede every credentials
         // read, since it replaces the credentials provider in shipped builds.
         suzuri_migration::init(cx);
+        let release_channel = ReleaseChannel::global(cx);
+        // SUZURI: dev is Suzuri's release channel, and its display_name() reads
+        // "Zed Dev", which the OS would show on every system notification.
+        let app_name = if release_channel == ReleaseChannel::Dev {
+            paths::APP_NAME
+        } else {
+            release_channel.display_name()
+        };
+        cx.set_app_identity(release_channel.app_id(), app_name);
         gpui_tokio::init(cx);
         if let Some(app_commit_sha) = app_commit_sha {
             AppCommitSha::set_global(app_commit_sha, cx);
