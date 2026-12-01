@@ -2395,13 +2395,14 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     Some(section) => format!("{target} › {section}"),
                     None => target.clone(),
                 };
+                let image_base_directory = state.image_base_directory(base_directory.as_deref());
                 render_embed_block(
                     state,
                     SharedString::from(label),
                     body,
                     weak_editor.clone(),
                     marker.range.clone(),
-                    base_directory.clone(),
+                    image_base_directory,
                     marker.indent_columns,
                     image_cache.clone(),
                 )
@@ -2779,6 +2780,16 @@ impl EmbedState {
             Self::Loading => "\u{0}loading".to_string(),
             Self::Missing => "\u{0}missing".to_string(),
             Self::Ready { body, .. } => format!("\u{0}ready\n{body}"),
+        }
+    }
+
+    /// The folder an embedded note's relative image paths resolve against:
+    /// the embedded note's own, since that is where its author wrote them,
+    /// not the folder of the note embedding it.
+    fn image_base_directory(&self, embedding_directory: Option<&Path>) -> Option<PathBuf> {
+        match self {
+            Self::Ready { absolute, .. } => absolute.parent().map(Path::to_path_buf),
+            Self::Loading | Self::Missing => embedding_directory.map(Path::to_path_buf),
         }
     }
 }

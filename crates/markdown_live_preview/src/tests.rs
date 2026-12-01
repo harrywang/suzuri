@@ -1385,6 +1385,43 @@ fn test_local_image_path_resolves_only_files_on_disk() {
     assert_eq!(local_image_path("shot.png", None), None);
 }
 
+#[gpui::test]
+fn test_embedded_note_images_resolve_beside_the_embedded_note(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("failed to create a temp dir");
+    let embedding = dir.path().join("vault");
+    let embedded = embedding.join("sub");
+    std::fs::create_dir_all(&embedded).unwrap();
+    // The same relative path exists beside both notes; the embedded note
+    // means its own.
+    std::fs::write(embedding.join("chart.png"), b"wrong").unwrap();
+    std::fs::write(embedded.join("chart.png"), b"right").unwrap();
+
+    let path = cx.update(|_| ProjectPath {
+        worktree_id: project::WorktreeId::from_usize(0),
+        path: util::rel_path::rel_path("sub/Embedded.md").into(),
+    });
+    let ready = EmbedState::Ready {
+        body: "![](chart.png)".into(),
+        path,
+        absolute: embedded.join("Embedded.md"),
+    };
+    let base = ready.image_base_directory(Some(&embedding));
+    assert_eq!(base.as_deref(), Some(embedded.as_path()));
+    assert_eq!(
+        local_image_path("chart.png", base.as_deref()),
+        Some(std::fs::canonicalize(embedded.join("chart.png")).unwrap())
+    );
+
+    // Until the note loads there is nothing to resolve; the embedding
+    // note's folder stands in.
+    assert_eq!(
+        EmbedState::Loading
+            .image_base_directory(Some(&embedding))
+            .as_deref(),
+        Some(embedding.as_path())
+    );
+}
+
 /// The whole gesture, end to end, through real event dispatch: press on one
 /// of two image widgets, drag past the arming threshold, cross the document,
 /// release. This is what catches wiring bugs the unit tests cannot — most
