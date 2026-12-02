@@ -7,9 +7,9 @@
 
 use std::{any::TypeId, ops::Range};
 
-use editor::Editor;
+use editor::{Editor, actions::Newline};
 use gpui::{App, Context, DispatchPhase, Window, actions};
-use language::LanguageName;
+use language::{BufferSnapshot, LanguageName};
 use multi_buffer::MultiBufferOffset;
 use util::ResultExt as _;
 
@@ -92,6 +92,7 @@ fn register_editor(editor: &mut Editor, _window: Option<&mut Window>, _cx: &mut 
     register::<ToggleHeading5>(editor, |text, selection| set_heading(text, selection, 5));
     register::<ToggleHeading6>(editor, |text, selection| set_heading(text, selection, 6));
     register::<ClearHeading>(editor, |text, selection| set_heading(text, selection, 0));
+    register_quote_continuation(editor);
 }
 
 fn register<A: gpui::Action>(editor: &mut Editor, transform: fn(&str, Range<usize>) -> Change) {
@@ -134,10 +135,21 @@ fn apply(
     let display = editor.display_snapshot(cx);
     let selections = editor.selections.all::<MultiBufferOffset>(&display);
 
-    let mut changes: Vec<Change> = selections
+    let changes: Vec<Change> = selections
         .iter()
         .map(|selection| transform(&text, selection.start.0..selection.end.0))
         .collect();
+    apply_changes(editor, changes, window, cx);
+}
+
+/// Makes `changes` one undoable edit and moves each selection to where its
+/// change says it lands.
+fn apply_changes(
+    editor: &mut Editor,
+    mut changes: Vec<Change>,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
     changes.sort_by_key(|change| change.range.start);
     // Two cursors in the same word would produce overlapping edits; the
     // first one wins rather than the buffer receiving a contradiction.
@@ -612,6 +624,223 @@ fn set_heading(text: &str, selection: Range<usize>, level: usize) -> Change {
     }
 }
 
+/// Enter in a block quote continues the quote, as Obsidian and Typora do: the
+/// new line repeats the `>` markers, and a list item inside the quote
+/// continues as a list item. Enter on a quote line with nothing after its
+/// markers leaves one level of the quote instead. Zed continues lists but
+/// knows nothing of quotes, so without this the new line drops out of the
+/// quote, and the list indentation it carries over shows up once a `>` is
+/// typed back in.
+fn register_quote_continuation(editor: &mut Editor) {
+    editor
+        .register_action_renderer(|editor, window, cx| {
+            if !is_markdown(editor, cx) {
+                return;
+            }
+            let weak_editor = cx.weak_entity();
+            window.on_action(TypeId::of::<Newline>(), move |_, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let handled = weak_editor
+                    .update(cx, |editor, cx| continue_quotes(editor, window, cx))
+                    .log_err()
+                    .unwrap_or(false);
+                if !handled {
+                    cx.propagate();
+                }
+            });
+        })
+        .detach();
+}
+
+/// Continues the quote at every cursor, or returns false, leaving the buffer
+/// untouched, when any selection is not a cursor on a quote line, so Zed's own
+/// newline (indentation, list continuation) handles the rest.
+fn continue_quotes(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) -> bool {
+    if editor.read_only(cx) {
+        return false;
+    }
+    let multibuffer = editor.buffer().read(cx);
+    let extend_lists = multibuffer.language_settings(cx).extend_list_on_newline;
+    let snapshot = multibuffer.snapshot(cx);
+    let text = snapshot.text();
+    let display = editor.display_snapshot(cx);
+    let selections = editor.selections.all::<MultiBufferOffset>(&display);
+
+    let mut changes = Vec::with_capacity(selections.len());
+    for selection in &selections {
+        if selection.start != selection.end {
+            return false;
+        }
+        let Some((change, marker)) = quote_newline(&text, selection.start.0, extend_lists) else {
+            return false;
+        };
+        // A `>` that opens a line of a code block, a shell prompt say, is
+        // text and not a quote.
+        let in_quote = snapshot
+            .point_to_buffer_offset(MultiBufferOffset(marker))
+            .is_some_and(|(buffer, offset)| is_block_quote_marker(buffer, offset.0));
+        if !in_quote {
+            return false;
+        }
+        changes.push(change);
+    }
+    apply_changes(editor, changes, window, cx);
+    true
+}
+
+fn is_block_quote_marker(buffer: &BufferSnapshot, offset: usize) -> bool {
+    // The innermost markdown layer, so a quote inside a ```markdown fence
+    // counts as a quote.
+    let Some(root) = buffer
+        .syntax_layers()
+        .filter(|layer| layer.language.name() == LanguageName::new(MARKDOWN))
+        .map(|layer| layer.node())
+        .filter(|node| node.start_byte() <= offset && offset < node.end_byte())
+        .min_by_key(|node| node.end_byte() - node.start_byte())
+    else {
+        return false;
+    };
+    let mut node = root.descendant_for_byte_range(offset, offset + 1);
+    while let Some(current) = node {
+        match current.kind() {
+            "block_quote" => return true,
+            "fenced_code_block" | "indented_code_block" | "html_block" => return false,
+            _ => node = current.parent(),
+        }
+    }
+    false
+}
+
+/// What Enter does at `cursor` when its line starts with quote markers, and
+/// the offset of the line's first `>`. `None` when the line is not quoted or
+/// the cursor sits among the markers.
+fn quote_newline(text: &str, cursor: usize, extend_lists: bool) -> Option<(Change, usize)> {
+    let line_start = text[..cursor].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = text[cursor..]
+        .find('\n')
+        .map_or(text.len(), |index| cursor + index);
+    let line = &text[line_start..line_end];
+    let (marker, prefix_len) = quote_prefix(line)?;
+    let column = cursor - line_start;
+    if column < prefix_len {
+        return None;
+    }
+    let prefix = &line[..prefix_len];
+    let body = &line[prefix_len..];
+    let list = extend_lists.then(|| list_item(body)).flatten();
+    let content_start = prefix_len + list.as_ref().map_or(0, |(marker_len, _)| *marker_len);
+
+    // An empty line between two quoted ones separates paragraphs inside the
+    // quote; stepping out there would split one callout into two.
+    let next_line_is_quoted = text[line_end..]
+        .strip_prefix('\n')
+        .is_some_and(|rest| quote_prefix(rest.split('\n').next().unwrap_or_default()).is_some());
+    if line[content_start.min(column)..].trim().is_empty()
+        && (list.is_some() || !next_line_is_quoted)
+    {
+        // Nothing written after the markers: Enter steps out rather than
+        // stacking empty lines, first out of the list item, then out of
+        // the innermost quote.
+        let replacement = match list {
+            Some(_) => prefix.to_string(),
+            None => {
+                let outer = &prefix[..prefix.rfind('>').unwrap_or(0)];
+                let previous_line_is_quoted =
+                    text[..line_start].strip_suffix('\n').is_some_and(|before| {
+                        quote_prefix(before.rsplit('\n').next().unwrap_or_default()).is_some()
+                    });
+                if !outer.trim().is_empty() {
+                    outer.to_string()
+                } else if previous_line_is_quoted {
+                    // A line straight after a quote continues it, lazily, so
+                    // text typed there would still be quoted (and indented,
+                    // under a list item). A blank line ends the quote.
+                    "\n".to_string()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        let change = Change {
+            range: line_start..line_end,
+            selection: replacement.len()..replacement.len(),
+            text: replacement,
+        };
+        return Some((change, line_start + marker));
+    }
+
+    let mut continuation = format!("\n{prefix}");
+    if let Some((marker_len, next_marker)) = &list
+        && column >= prefix_len + marker_len
+    {
+        continuation.push_str(next_marker);
+    }
+    let change = Change {
+        range: cursor..cursor,
+        selection: continuation.len()..continuation.len(),
+        text: continuation,
+    };
+    Some((change, line_start + marker))
+}
+
+/// The offset of a line's first `>` and the length of its quote markers with
+/// the one space each may carry, as in `> > `. A marker may be indented up to
+/// three spaces, as CommonMark allows.
+fn quote_prefix(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let marker = bytes.iter().take(4).position(|&byte| byte != b' ')?;
+    if bytes[marker] != b'>' {
+        return None;
+    }
+    let mut end = marker;
+    loop {
+        end += 1;
+        if matches!(bytes.get(end), Some(b' ' | b'\t')) {
+            end += 1;
+        }
+        let next = end
+            + bytes[end..]
+                .iter()
+                .take_while(|&&byte| byte == b' ')
+                .count();
+        if bytes.get(next) != Some(&b'>') {
+            return Some((marker, end));
+        }
+        end = next;
+    }
+}
+
+/// The length of a list item's marker with its indentation, and the marker a
+/// following item starts with: the next number of an ordered list, and an
+/// unchecked box after a task.
+fn list_item(body: &str) -> Option<(usize, String)> {
+    let indent = body.len() - body.trim_start_matches(' ').len();
+    let rest = &body[indent..];
+    let indentation = &body[..indent];
+    for task in ["- [ ] ", "- [x] ", "- [X] "] {
+        if rest.starts_with(task) {
+            return Some((indent + task.len(), format!("{indentation}- [ ] ")));
+        }
+    }
+    for bullet in ["- ", "* ", "+ "] {
+        if rest.starts_with(bullet) {
+            return Some((indent + bullet.len(), format!("{indentation}{bullet}")));
+        }
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits) {
+        let delimiter = &rest[digits..];
+        if delimiter.starts_with(". ") || delimiter.starts_with(") ") {
+            let number: u64 = rest[..digits].parse().ok()?;
+            let next = format!("{indentation}{}{}", number + 1, &delimiter[..2]);
+            return Some((indent + digits + 2, next));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,5 +1070,92 @@ mod tests {
     #[test]
     fn link_with_nothing_to_wrap_inserts_an_empty_link() {
         assert_eq!(link("a ˇ b"), "a [ˇ]() b");
+    }
+
+    fn enter(marked: &str) -> Option<String> {
+        let (text, selection) = parse(marked);
+        let (change, _) = quote_newline(&text, selection.start, true)?;
+        Some(run(marked, |_, _| change.clone()))
+    }
+
+    #[test]
+    fn enter_in_a_quote_repeats_its_markers() {
+        assert_eq!(enter("> Helloˇ").as_deref(), Some("> Hello\n> ˇ"));
+        assert_eq!(enter("> [!NOTE]ˇ").as_deref(), Some("> [!NOTE]\n> ˇ"));
+        assert_eq!(enter("> > nestedˇ").as_deref(), Some("> > nested\n> > ˇ"));
+        assert_eq!(enter("  >tightˇ").as_deref(), Some("  >tight\n  >ˇ"));
+        assert_eq!(enter("> spˇlit").as_deref(), Some("> sp\n> ˇlit"));
+    }
+
+    #[test]
+    fn enter_in_a_quoted_list_continues_the_list() {
+        assert_eq!(enter("> - itemˇ").as_deref(), Some("> - item\n> - ˇ"));
+        assert_eq!(
+            enter(">   * nestedˇ").as_deref(),
+            Some(">   * nested\n>   * ˇ")
+        );
+        assert_eq!(enter("> 9. nineˇ").as_deref(), Some("> 9. nine\n> 10. ˇ"));
+        assert_eq!(
+            enter("> - [x] doneˇ").as_deref(),
+            Some("> - [x] done\n> - [ ] ˇ")
+        );
+    }
+
+    #[test]
+    fn enter_on_an_empty_quote_line_steps_out_one_level() {
+        assert_eq!(enter("> a\n> - ˇ").as_deref(), Some("> a\n> ˇ"));
+        assert_eq!(enter("> a\n> ˇ").as_deref(), Some("> a\n\nˇ"));
+        assert_eq!(enter("> a\n> > ˇ").as_deref(), Some("> a\n> ˇ"));
+        assert_eq!(enter(">ˇ").as_deref(), Some("ˇ"));
+    }
+
+    #[test]
+    fn an_empty_line_inside_a_quote_does_not_split_it() {
+        assert_eq!(enter("> a\n>ˇ\n> b").as_deref(), Some("> a\n>\n>ˇ\n> b"));
+        assert_eq!(enter("> a\n> ˇ\n> b").as_deref(), Some("> a\n> \n> ˇ\n> b"));
+        assert_eq!(
+            enter("> - a\n> - ˇ\n> b").as_deref(),
+            Some("> - a\n> ˇ\n> b")
+        );
+    }
+
+    #[test]
+    fn lines_that_are_not_quotes_are_left_to_the_editor() {
+        assert_eq!(enter("plainˇ"), None);
+        assert_eq!(enter("    > four spaces is codeˇ"), None);
+        assert_eq!(enter("- itemˇ"), None);
+        assert_eq!(enter("ˇ> before the marker"), None);
+    }
+
+    #[gpui::test]
+    async fn enter_continues_a_quote_but_not_a_prompt_in_a_code_block(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            init(cx);
+        });
+        let mut cx = editor::test::editor_test_context::EditorTestContext::new(cx).await;
+        cx.update_buffer(|buffer, cx| buffer.set_language(Some(language::markdown_lang()), cx));
+
+        cx.set_state("> [!NOTE]\n> - itemˇ\n");
+        cx.executor().run_until_parked();
+        cx.dispatch_action(Newline);
+        cx.assert_editor_state("> [!NOTE]\n> - item\n> - ˇ\n");
+        cx.dispatch_action(Newline);
+        cx.assert_editor_state("> [!NOTE]\n> - item\n> ˇ\n");
+
+        cx.set_state("```sh\n> echo hiˇ\n```\n");
+        cx.executor().run_until_parked();
+        cx.dispatch_action(Newline);
+        cx.assert_editor_state("```sh\n> echo hi\nˇ\n```\n");
+
+        cx.set_state("plainˇ\n");
+        cx.executor().run_until_parked();
+        cx.dispatch_action(Newline);
+        cx.assert_editor_state("plain\nˇ\n");
     }
 }
