@@ -22,6 +22,9 @@ async-task.workspace = true
 async-tungstenite = { workspace = true, features = ["tokio", "tokio-rustls-manual-roots", "tokio-runtime"] }
 base64.workspace = true
 client.workspace = true
+# SUZURI: begin. Notebooks detect changes to their file.
+clock.workspace = true
+# SUZURI: end
 collections.workspace = true
 command_palette_hooks.workspace = true
 editor.workspace = true

@@ -1027,6 +1027,38 @@ impl Item for Editor {
                 }
             }
 
+            // SUZURI: begin. A change on disk is reported with a delay, and an autosave
+            // due in between would overwrite it, so look at the files first.
+            let mut buffers_to_save = buffers_to_save;
+            if options.autosave {
+                let refreshes = cx.update(|_, cx| {
+                    buffers_to_save
+                        .iter()
+                        .filter_map(|buffer| {
+                            let file = File::from_dyn(buffer.read(cx).file())?;
+                            let (worktree, path) = (file.worktree.clone(), file.path.clone());
+                            file.disk_state.mtime()?;
+                            worktree.update(cx, |worktree, cx| {
+                                Some(worktree.as_local()?.refresh_entry(path, None, cx))
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })?;
+                for refresh in refreshes {
+                    // Fails for a file that was deleted, which is checked for below.
+                    refresh.await.ok();
+                }
+                buffers_to_save.retain(|buffer| {
+                    buffer.read_with(cx, |buffer, _| {
+                        let is_deleted = buffer
+                            .file()
+                            .is_some_and(|file| file.disk_state().is_deleted());
+                        !buffer.has_conflict() && !is_deleted
+                    })
+                });
+            }
+            // SUZURI: end
+
             if !buffers_to_save.is_empty() {
                 project
                     .update(cx, |project, cx| {
