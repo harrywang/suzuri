@@ -475,6 +475,12 @@ impl PdfViewer {
 
         let scale = fit_scale * self.zoom_level;
         let mut highlights = Vec::new();
+        // The tint that reads clearly on white all but vanishes on dark paper.
+        let color = if self.page_colors.is_some() {
+            gpui::rgba(0x3584e470)
+        } else {
+            gpui::rgba(0x3584e430)
+        };
 
         if glyph_start <= glyph_end {
             log::debug!(
@@ -497,11 +503,7 @@ impl PdfViewer {
                         glyph.y,
                     );
                 }
-                highlights.push(Self::glyph_highlight(
-                    glyph,
-                    scale,
-                    gpui::rgba(0x3584e430).into(),
-                ));
+                highlights.push(Self::glyph_highlight(glyph, scale, color.into()));
             }
         }
 

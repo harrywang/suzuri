@@ -1,9 +1,13 @@
 use gpui::{Context, EventEmitter, IntoElement, Subscription, WeakEntity, Window};
+use settings::Settings as _;
 use ui::prelude::*;
-use ui::{IconButton, IconName, IconSize, Tooltip};
+use ui::{ButtonLike, IconButton, IconName, IconSize, Tooltip};
 use workspace::{ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, item::ItemHandle};
 
-use super::{CopyDocumentText, FitToView, PdfViewer, ResetZoom, ZoomIn, ZoomOut};
+use super::{
+    CopyDocumentText, FitToView, PdfViewer, PdfViewerSettings, ResetZoom, ToggleDarkPages, ZoomIn,
+    ZoomOut,
+};
 
 pub struct PdfViewToolbarControls {
     pdf_view: Option<WeakEntity<PdfViewer>>,
@@ -107,6 +111,26 @@ impl Render for PdfViewToolbarControls {
                         }
                     }),
             )
+            .when(!cx.theme().appearance().is_light(), |row| {
+                row.child(
+                    ButtonLike::new("dark-pages")
+                        .toggle_state(PdfViewerSettings::get_global(cx).dark_pages)
+                        .child(Icon::from_path("icons/suzuri_dark_pages.svg").size(IconSize::Small))
+                        .tooltip(|_window, cx| {
+                            Tooltip::for_action("Dark Pages", &ToggleDarkPages, cx)
+                        })
+                        .on_click({
+                            let pdf_view = pdf_view.downgrade();
+                            move |_, window, cx| {
+                                if let Some(view) = pdf_view.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.toggle_dark_pages(&ToggleDarkPages, window, cx);
+                                    });
+                                }
+                            }
+                        }),
+                )
+            })
             .into_any_element()
     }
 }

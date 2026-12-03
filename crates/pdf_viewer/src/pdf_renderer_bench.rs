@@ -91,7 +91,7 @@ fn bench_render_phases() {
         render_times.push(render_elapsed);
 
         let t_convert = Instant::now();
-        let _image = pixmap_to_render_image(&pixmap).expect("Failed to convert pixmap");
+        let _image = pixmap_to_render_image(&pixmap, None).expect("Failed to convert pixmap");
         let convert_elapsed = t_convert.elapsed();
         convert_times.push(convert_elapsed);
 

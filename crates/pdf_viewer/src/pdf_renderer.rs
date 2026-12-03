@@ -72,7 +72,48 @@ pub fn parse_metadata(pdf_bytes: &[u8]) -> Result<PdfMetadata> {
     })
 }
 
-fn pixmap_to_render_image(pixmap: &hayro::vello_cpu::Pixmap) -> Result<Arc<RenderImage>> {
+/// The theme colors that stand in for a page's white paper and black ink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageColors {
+    pub paper: [u8; 3],
+    pub ink: [u8; 3],
+}
+
+impl PageColors {
+    /// Flips a pixel's brightness while keeping its hue, then fits the result
+    /// between paper and ink. Brightness is weighted the way the eye sees it,
+    /// so the pure blue of LaTeX links comes out pale blue; a plain lightness
+    /// flip leaves that blue unchanged, and unreadable on dark paper.
+    fn recolor(&self, rgb: [u8; 3]) -> [u8; 3] {
+        let flip = 255 - 2 * luma(rgb);
+        std::array::from_fn(|channel| {
+            let flipped = (i32::from(rgb[channel]) + flip).clamp(0, 255);
+            let paper = i32::from(self.paper[channel]);
+            let ink = i32::from(self.ink[channel]);
+            (paper + (ink - paper) * flipped / 255) as u8
+        })
+    }
+}
+
+fn luma([r, g, b]: [u8; 3]) -> i32 {
+    (299 * i32::from(r) + 587 * i32::from(g) + 114 * i32::from(b)) / 1000
+}
+
+/// Whether a page is dark as authored, as many slides are. Recoloring one
+/// would turn it into the bright page the reader asked not to see.
+fn is_dark_page(pixmap: &hayro::vello_cpu::Pixmap) -> bool {
+    let pixels = pixmap.data();
+    let total: i64 = pixels
+        .iter()
+        .map(|pixel| i64::from(luma([pixel.r, pixel.g, pixel.b])))
+        .sum();
+    total < 128 * pixels.len() as i64
+}
+
+fn pixmap_to_render_image(
+    pixmap: &hayro::vello_cpu::Pixmap,
+    page_colors: Option<PageColors>,
+) -> Result<Arc<RenderImage>> {
     let width = pixmap.width() as u32;
     let height = pixmap.height() as u32;
 
@@ -80,11 +121,13 @@ fn pixmap_to_render_image(pixmap: &hayro::vello_cpu::Pixmap) -> Result<Arc<Rende
     // GPUI expects BGRA with premultiplied alpha, so swap R and B.
     let raw_pixels = pixmap.data();
     let mut bgra_pixels: Vec<u8> = Vec::with_capacity(raw_pixels.len() * 4);
+    let page_colors = page_colors.filter(|_| !is_dark_page(pixmap));
     for pixel in raw_pixels {
-        bgra_pixels.push(pixel.b);
-        bgra_pixels.push(pixel.g);
-        bgra_pixels.push(pixel.r);
-        bgra_pixels.push(pixel.a);
+        // Pages are rasterised onto opaque white, so premultiplied and plain
+        // color values are the same here.
+        let rgb = [pixel.r, pixel.g, pixel.b];
+        let [r, g, b] = page_colors.map_or(rgb, |colors| colors.recolor(rgb));
+        bgra_pixels.extend_from_slice(&[b, g, r, pixel.a]);
     }
 
     let image_buffer =
@@ -522,6 +565,7 @@ pub fn render_single_page(
     page_index: usize,
     scale_factor: f32,
     bg_color: AlphaColor<Srgb>,
+    page_colors: Option<PageColors>,
 ) -> Result<RenderedPage> {
     let pages = pdf.pages();
     let all_pages: Vec<_> = pages.iter().collect();
@@ -540,7 +584,7 @@ pub fn render_single_page(
     let pixmap = hayro::render(page, &interpreter_settings, &render_settings);
     let width = pixmap.width() as u32;
     let height = pixmap.height() as u32;
-    let image = pixmap_to_render_image(&pixmap)?;
+    let image = pixmap_to_render_image(&pixmap, page_colors)?;
 
     Ok(RenderedPage {
         image,
@@ -623,6 +667,55 @@ mod tests {
         pdf.extend_from_slice(b"%%EOF\n");
 
         pdf
+    }
+
+    const DARK: PageColors = PageColors {
+        paper: [30, 32, 36],
+        ink: [210, 212, 216],
+    };
+
+    #[test]
+    fn recoloring_swaps_paper_and_ink_and_keeps_links_readable() {
+        assert_eq!(DARK.recolor([255; 3]), DARK.paper);
+        assert_eq!(DARK.recolor([0; 3]), DARK.ink);
+
+        let link = DARK.recolor([0, 0, 255]);
+        assert!(link[2] > link[0], "a blue link stays blue: {link:?}");
+        assert!(luma(link) > 128, "and is bright on dark paper: {link:?}");
+    }
+
+    /// The BGRA pixels of a 100x100 page that draws `content`.
+    fn rendered_pixels(content: &str, page_colors: Option<PageColors>) -> Vec<u8> {
+        let pdf = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+             2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+             3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+             /Contents 4 0 R >>\nendobj\n\
+             4 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n\
+             trailer\n<< /Size 5 /Root 1 0 R >>\n%%EOF\n",
+            content.len()
+        );
+        let pdf = open_pdf(pdf.as_bytes()).expect("the PDF opens");
+        let white = hayro::vello_cpu::color::palette::css::WHITE;
+        let page = render_single_page(&pdf, 0, 1.0, white, page_colors).expect("the page renders");
+        page.image.as_bytes(0).expect("a frame").to_vec()
+    }
+
+    #[test]
+    fn dark_pages_recolor_light_pages_and_leave_dark_ones_alone() {
+        // A black square in the bottom left corner of a white page.
+        let light = "0 0 0 rg 0 0 20 20 re f";
+        let pixels = rendered_pixels(light, Some(DARK));
+        let top_left = &pixels[..4];
+        let bottom_left = &pixels[(95 * 100 + 5) * 4..][..4];
+        assert_eq!(top_left, [36, 32, 30, 255], "paper, as BGRA");
+        assert_eq!(bottom_left, [216, 212, 210, 255], "ink, as BGRA");
+
+        let slide = "0.1 0.1 0.2 rg 0 0 100 100 re f";
+        assert_eq!(
+            rendered_pixels(slide, Some(DARK)),
+            rendered_pixels(slide, None)
+        );
     }
 
     #[test]

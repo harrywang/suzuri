@@ -37,6 +37,7 @@ use gpui::{
     TextAlign, TextStyleRefinement, Window, actions, canvas, div, img, point, px,
 };
 use project::Project;
+use settings::{RegisterSetting, Settings, SettingsStore, update_settings_file};
 use ui::WithScrollbar;
 use ui::prelude::*;
 use workspace::{
@@ -46,7 +47,7 @@ use workspace::{
     searchable::{SearchEvent, SearchableItemHandle},
 };
 
-use pdf_renderer::{PageDimensions, PageTextLayout, PdfMetadata};
+use pdf_renderer::{PageColors, PageDimensions, PageTextLayout, PdfMetadata};
 
 const PAGE_GAP_PX: f32 = 20.0;
 /// Grey canvas showing on each side of a page at zoom 1.0, so a page reads
@@ -104,8 +105,25 @@ actions!(
         ScrollScreenDown,
         /// Scroll up by one screen.
         ScrollScreenUp,
+        /// Recolor PDF pages to match the dark theme, or show them as authored.
+        ToggleDarkPages,
     ]
 );
+
+#[derive(Clone, Debug, PartialEq, RegisterSetting)]
+pub struct PdfViewerSettings {
+    /// Whether pages take the theme's colors while a dark theme is active.
+    pub dark_pages: bool,
+}
+
+impl Settings for PdfViewerSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        let content = content.pdf_viewer.clone().unwrap_or_default();
+        Self {
+            dark_pages: content.dark_pages.unwrap_or(false),
+        }
+    }
+}
 
 pub enum PdfViewEvent {
     TitleChanged,
@@ -139,6 +157,8 @@ pub struct PdfViewer {
     render_error: Option<SharedString>,
     zoom_level: f32,
     render_scale: f32,
+    /// What pages are recolored to, or `None` to show them as authored.
+    page_colors: Option<PageColors>,
     /// The window's device-pixel ratio, captured each frame in `render`.
     display_scale: f32,
     pan_x: Pixels,
@@ -168,9 +188,17 @@ pub struct PdfViewer {
     _page_input_subscription: Subscription,
 }
 
-/// The rendered page cache, keyed by page index, holding the scale each page
-/// was rasterised at alongside its image.
-type RenderedPages = HashMap<usize, (f32, Arc<RenderImage>)>;
+/// How a page was rasterised. A cached page whose style is not the current one
+/// is out of date.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PageStyle {
+    scale: f32,
+    colors: Option<PageColors>,
+}
+
+/// The rendered page cache, keyed by page index, holding the style each page
+/// was rasterised with alongside its image.
+type RenderedPages = HashMap<usize, (PageStyle, Arc<RenderImage>)>;
 
 /// Places a freshly rendered page, returning the image it displaced so the
 /// caller can free that image's sprite-atlas tile with `App::drop_image`.
@@ -184,12 +212,12 @@ type RenderedPages = HashMap<usize, (f32, Arc<RenderImage>)>;
 fn place_rendered_page(
     rendered_pages: &mut RenderedPages,
     page_index: usize,
-    scale: f32,
+    style: PageStyle,
     image: Arc<RenderImage>,
 ) -> Option<Arc<RenderImage>> {
     rendered_pages
-        .insert(page_index, (scale, image))
-        .map(|(_scale, displaced)| displaced)
+        .insert(page_index, (style, image))
+        .map(|(_style, displaced)| displaced)
 }
 
 /// Empties the rendered page cache, handing back every image so the caller can
@@ -198,7 +226,7 @@ fn place_rendered_page(
 fn take_rendered_pages(rendered_pages: &mut RenderedPages) -> Vec<Arc<RenderImage>> {
     rendered_pages
         .drain()
-        .map(|(_index, (_scale, image))| image)
+        .map(|(_index, (_style, image))| image)
         .collect()
 }
 
@@ -220,6 +248,8 @@ impl PdfViewer {
             },
         )
         .detach();
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
         // Free the sprite-atlas tiles of every page still displayed when the
         // tab closes. Dropping the view frees the CPU bitmaps, but a
         // RenderImage's GPU tile lives until drop_image, so without this every
@@ -292,6 +322,7 @@ impl PdfViewer {
             render_error: None,
             zoom_level: 1.0,
             render_scale: SCREEN_SCALE_FACTOR,
+            page_colors: None,
             display_scale: SCREEN_SCALE_FACTOR,
             pan_x: px(0.0),
             laid_out_viewport_width: 0.0,
@@ -372,7 +403,7 @@ impl PdfViewer {
                         .filter(|index| *index >= page_count)
                         .collect();
                     for index in dropped {
-                        if let Some((_scale, image)) = this.rendered_pages.remove(&index) {
+                        if let Some((_style, image)) = this.rendered_pages.remove(&index) {
                             cx.drop_image(image, None);
                         }
                     }
@@ -407,7 +438,8 @@ impl PdfViewer {
     /// rather than a named token because no theme token means "canvas behind
     /// paper" — the closest, `element_background`, is a button colour that
     /// some themes tint — and deriving keeps the theme's own hue while
-    /// guaranteeing contrast against a white page in every theme.
+    /// guaranteeing contrast against a white page in every theme, and against
+    /// one recolored to the editor background itself.
     fn canvas_color(cx: &App) -> gpui::Hsla {
         let mut canvas = cx.theme().colors().editor_background;
         if canvas.l > 0.5 {
@@ -810,6 +842,43 @@ impl PdfViewer {
         }
     }
 
+    /// Follows the theme and the `dark_pages` setting. Pages being rasterised
+    /// in the old colors are abandoned, as they are when the scale changes.
+    fn update_page_colors_if_needed(&mut self, cx: &App) {
+        let recolor =
+            PdfViewerSettings::get_global(cx).dark_pages && !cx.theme().appearance().is_light();
+        let page_colors = recolor.then(|| {
+            let rgb = |color: gpui::Hsla| {
+                let color = color.to_rgb();
+                [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as u8)
+            };
+            let colors = cx.theme().colors();
+            PageColors {
+                paper: rgb(colors.editor_background),
+                ink: rgb(colors.editor_foreground),
+            }
+        });
+        if page_colors != self.page_colors {
+            self.page_colors = page_colors;
+            self.cancel_token.store(true, Ordering::Relaxed);
+            self.cancel_token = Arc::new(AtomicBool::new(false));
+            self.pages_in_flight.clear();
+        }
+    }
+
+    fn toggle_dark_pages(
+        &mut self,
+        _: &ToggleDarkPages,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dark_pages = !PdfViewerSettings::get_global(cx).dark_pages;
+        let fs = self.project.read(cx).fs().clone();
+        update_settings_file(fs, cx, move |content, _| {
+            content.pdf_viewer.get_or_insert_default().dark_pages = Some(dark_pages);
+        });
+    }
+
     fn request_visible_pages(&mut self, cx: &mut Context<Self>) {
         if self.metadata.is_none() {
             return;
@@ -817,6 +886,7 @@ impl PdfViewer {
         // Covers first layout, window resize, and display changes; the
         // hysteresis inside keeps this cheap when nothing moved.
         self.update_render_scale_if_needed();
+        self.update_page_colors_if_needed(cx);
 
         let bounds = self.scroll_handle.bounds();
         let viewport_height = {
@@ -831,13 +901,16 @@ impl PdfViewer {
         let visible = self.visible_page_range(viewport_height, viewport_width);
         let target_range = self.buffered_range(visible.clone());
 
-        let current_scale = self.render_scale;
+        let style = PageStyle {
+            scale: self.render_scale,
+            colors: self.page_colors,
+        };
         let needs_render = |index: &usize| -> bool {
             !self.pages_in_flight.contains(index)
                 && self
                     .rendered_pages
                     .get(index)
-                    .map_or(true, |(scale, _)| *scale != current_scale)
+                    .map_or(true, |(rendered, _)| *rendered != style)
         };
 
         let mut needed: Vec<usize> = visible.clone().filter(&needs_render).collect();
@@ -862,7 +935,6 @@ impl PdfViewer {
         );
 
         let pdf_bytes = self.pdf_item.read(cx).pdf_bytes().clone();
-        let render_scale = self.render_scale;
         let cancel_token = self.cancel_token.clone();
 
         let (sender, receiver) = smol::channel::unbounded::<(usize, Arc<RenderImage>)>();
@@ -899,7 +971,13 @@ impl PdfViewer {
                         continue;
                     }
                     log::debug!("pdf_viewer: rendering page {}...", page_index + 1);
-                    match pdf_renderer::render_single_page(&pdf, page_index, render_scale, WHITE) {
+                    match pdf_renderer::render_single_page(
+                        &pdf,
+                        page_index,
+                        style.scale,
+                        WHITE,
+                        style.colors,
+                    ) {
                         Ok(rendered) => {
                             log::debug!(
                                 "pdf_viewer: page {} rendered ({}x{})",
@@ -927,13 +1005,12 @@ impl PdfViewer {
 
         self.render_task = cx.spawn(async move |this, cx| {
             while let Ok((page_index, image)) = receiver.recv().await {
-                let scale = render_scale;
                 this.update(cx, |this, cx| {
                     this.pages_in_flight.remove(&page_index);
                     // Re-rendering a page at a new scale displaces the previous
                     // image, whose atlas tile is only freed explicitly.
                     if let Some(displaced) =
-                        place_rendered_page(&mut this.rendered_pages, page_index, scale, image)
+                        place_rendered_page(&mut this.rendered_pages, page_index, style, image)
                     {
                         cx.drop_image(displaced, None);
                     }
@@ -965,7 +1042,13 @@ impl PdfViewer {
         let display_width = px(dimensions.width * scale);
         let display_height = px(dimensions.height * scale);
 
-        let page_content = if let Some((_scale, image)) = self.rendered_pages.get(&index) {
+        // A page still in the old colors would flash white as it scrolled into
+        // view, so the placeholder stands in until it is redrawn.
+        let rendered = self
+            .rendered_pages
+            .get(&index)
+            .filter(|(style, _)| style.colors == self.page_colors);
+        let page_content = if let Some((_style, image)) = rendered {
             img(image.clone())
                 .id(("pdf-page", index))
                 .w(display_width)
@@ -976,11 +1059,13 @@ impl PdfViewer {
                 .id(("pdf-page-placeholder", index))
                 .w(display_width)
                 .h(display_height)
-                // Rendered pages arrive white (hayro rasterises onto WHITE),
-                // so the placeholder is white too, not a theme colour: it is
-                // standing in for a sheet of paper, and on the grey canvas it
-                // should read as one.
-                .bg(gpui::white())
+                // The placeholder stands in for a sheet of paper, so it takes
+                // the color the rendered page will have: white, unless pages
+                // are being recolored.
+                .bg(self.page_colors.map_or(gpui::white(), |colors| {
+                    let [r, g, b] = colors.paper.map(u32::from);
+                    gpui::rgb(r << 16 | g << 8 | b).into()
+                }))
                 .flex()
                 .justify_center()
                 .items_center()
@@ -1316,6 +1401,11 @@ impl Render for PdfViewer {
             .on_action(cx.listener(Self::scroll_up))
             .on_action(cx.listener(Self::scroll_screen_down))
             .on_action(cx.listener(Self::scroll_screen_up))
+            // Pages are never recolored in a light theme, so the action is
+            // unavailable there.
+            .when(!cx.theme().appearance().is_light(), |this| {
+                this.on_action(cx.listener(Self::toggle_dark_pages))
+            })
             // Take the space the pane leaves rather than asking for the
             // parent's full height: measured in a running window, a
             // `size_full` root put this view's bounds 45px below the pane's
@@ -1521,6 +1611,7 @@ impl Item for PdfViewer {
                 render_error: self.render_error.clone(),
                 zoom_level: self.zoom_level,
                 render_scale: self.render_scale,
+                page_colors: self.page_colors,
                 display_scale: self.display_scale,
                 pan_x: self.pan_x,
                 laid_out_viewport_width: 0.0,
@@ -1597,6 +1688,13 @@ mod rendered_page_tests {
     use image::Frame;
     use smallvec::SmallVec;
 
+    fn style(scale: f32) -> PageStyle {
+        PageStyle {
+            scale,
+            colors: None,
+        }
+    }
+
     fn test_image() -> Arc<RenderImage> {
         // A 1x1 BGRA pixel. Only the process-unique id matters here.
         let buffer = image::ImageBuffer::from_raw(1, 1, vec![0u8; 4]).expect("buffer");
@@ -1606,7 +1704,7 @@ mod rendered_page_tests {
     #[test]
     fn first_render_of_a_page_displaces_nothing() {
         let mut pages = RenderedPages::default();
-        let displaced = place_rendered_page(&mut pages, 0, 2.0, test_image());
+        let displaced = place_rendered_page(&mut pages, 0, style(2.0), test_image());
         assert!(displaced.is_none(), "a fresh page slot displaces nothing");
         assert_eq!(pages.len(), 1);
     }
@@ -1616,11 +1714,11 @@ mod rendered_page_tests {
         let mut pages = RenderedPages::default();
         let old = test_image();
         let old_id = old.id;
-        place_rendered_page(&mut pages, 3, 2.0, old);
+        place_rendered_page(&mut pages, 3, style(2.0), old);
 
         let new = test_image();
         let new_id = new.id;
-        let displaced = place_rendered_page(&mut pages, 3, 4.0, new)
+        let displaced = place_rendered_page(&mut pages, 3, style(4.0), new)
             .expect("re-rendering a page must return the image it replaced");
 
         assert_eq!(
@@ -1628,7 +1726,7 @@ mod rendered_page_tests {
             "the previous image must come back so its tile can be freed"
         );
         assert_eq!(pages[&3].1.id, new_id);
-        assert_eq!(pages[&3].0, 4.0, "the new scale must be recorded");
+        assert_eq!(pages[&3].0, style(4.0), "the new style must be recorded");
     }
 
     #[test]
@@ -1638,7 +1736,7 @@ mod rendered_page_tests {
             .map(|index| {
                 let image = test_image();
                 let id = image.id;
-                place_rendered_page(&mut pages, index, 2.0, image);
+                place_rendered_page(&mut pages, index, style(2.0), image);
                 id
             })
             .collect();
@@ -1668,7 +1766,7 @@ mod rendered_page_tests {
 mod navigation_tests {
     use super::*;
     use fs::FakeFs;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, UpdateGlobal as _, VisualTestContext};
     use project::{ProjectItem as _, ProjectPath};
     use serde_json::json;
 
@@ -1835,6 +1933,41 @@ mod navigation_tests {
     /// Shift+wheel arrives as a horizontal-only delta, which the scroll
     /// container also turned into vertical scrolling, so the page moved
     /// diagonally instead of panning (#131).
+    #[gpui::test]
+    async fn dark_pages_follow_the_setting(cx: &mut TestAppContext) {
+        let (viewer, cx, _dir) = open_viewer(cx).await;
+        viewer.read_with(cx, |viewer, cx| {
+            assert!(
+                !cx.theme().appearance().is_light(),
+                "tests use a dark theme"
+            );
+            assert_eq!(viewer.page_colors, None, "off by default");
+        });
+
+        for dark_pages in [true, false] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        content.pdf_viewer.get_or_insert_default().dark_pages = Some(dark_pages);
+                    });
+                });
+            });
+            cx.run_until_parked();
+            viewer.read_with(cx, |viewer, _| {
+                assert_eq!(viewer.page_colors.is_some(), dark_pages);
+            });
+        }
+
+        let fs = viewer.read_with(cx, |viewer, cx| viewer.project.read(cx).fs().clone());
+        fs.create_dir(paths::config_dir())
+            .await
+            .expect("config dir");
+        cx.dispatch_action(ToggleDarkPages);
+        cx.run_until_parked();
+        let written = fs.load(paths::settings_file()).await.expect("settings");
+        assert!(written.contains("\"dark_pages\": true"), "{written}");
+    }
+
     #[gpui::test]
     async fn horizontal_scrolling_pans_without_scrolling_down(cx: &mut TestAppContext) {
         let (viewer, cx, _dir) = open_viewer(cx).await;

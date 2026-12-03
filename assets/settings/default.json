@@ -201,6 +201,12 @@
     // computers. Sync Now checks at once.
     "pull_interval_minutes": 5,
   },
+  // PDF viewer settings
+  "pdf_viewer": {
+    // Whether to recolor PDF pages to match the theme while a dark theme is
+    // active. Photos are recolored too. The PDF toolbar has a button for this.
+    "dark_pages": false,
+  },
   // Live Typst and LaTeX preview settings
   "typeset_preview": {
     // Which engine compiles .tex files.

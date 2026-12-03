@@ -9,8 +9,31 @@ use crate::{SettingField, SettingItem, SettingsPage, SettingsPageItem, USER};
 pub(crate) fn suzuri_page() -> SettingsPage {
     SettingsPage {
         title: "Suzuri",
-        items: Box::new(auto_sync_section()),
+        items: auto_sync_section()
+            .into_iter()
+            .chain(pdf_viewer_section())
+            .collect(),
     }
+}
+
+fn pdf_viewer_section() -> [SettingsPageItem; 2] {
+    [
+        SettingsPageItem::SectionHeader("PDF Viewer"),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Dark Pages",
+            description: "Recolor PDF pages to match the theme while a dark theme is active.",
+            field: Box::new(SettingField::<bool> {
+                organization_override: None,
+                json_path: Some("pdf_viewer.dark_pages"),
+                pick: |content| content.pdf_viewer.as_ref()?.dark_pages.as_ref(),
+                write: |content, value, _| {
+                    content.pdf_viewer.get_or_insert_default().dark_pages = value;
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }),
+    ]
 }
 
 fn auto_sync_section() -> [SettingsPageItem; 3] {
