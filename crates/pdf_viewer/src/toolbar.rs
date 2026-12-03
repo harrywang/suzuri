@@ -115,7 +115,13 @@ impl Render for PdfViewToolbarControls {
                 row.child(
                     ButtonLike::new("dark-pages")
                         .toggle_state(PdfViewerSettings::get_global(cx).dark_pages)
-                        .child(Icon::from_path("icons/suzuri_dark_pages.svg").size(IconSize::Small))
+                        .child(
+                            Icon::from_path("icons/suzuri_dark_pages.svg")
+                                .size(IconSize::Small)
+                                .when(PdfViewerSettings::get_global(cx).dark_pages, |icon| {
+                                    icon.color(Color::Selected)
+                                }),
+                        )
                         .tooltip(|_window, cx| {
                             Tooltip::for_action("Dark Pages", &ToggleDarkPages, cx)
                         })
