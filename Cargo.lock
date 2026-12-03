@@ -16015,6 +16015,7 @@ dependencies = [
  "async-tungstenite",
  "base64 0.22.1",
  "client",
+ "clock",
  "collections",
  "command_palette_hooks",
  "editor",
@@ -18366,6 +18367,22 @@ dependencies = [
  "proptest",
  "rand 0.9.4",
  "rayon",
+]
+
+[[package]]
+name = "suzuri_disk_changes"
+version = "0.1.0"
+dependencies = [
+ "collections",
+ "editor",
+ "gpui",
+ "project",
+ "serde_json",
+ "settings",
+ "theme",
+ "theme_settings",
+ "util",
+ "workspace",
 ]
 
 [[package]]
@@ -23724,6 +23741,7 @@ dependencies = [
  "smol",
  "snippet_provider",
  "snippets_ui",
+ "suzuri_disk_changes",
  "suzuri_migration",
  "suzuri_recovery",
  "suzuri_sync",

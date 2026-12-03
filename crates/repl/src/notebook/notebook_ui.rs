@@ -29,6 +29,9 @@ use workspace::{Item, ItemHandle, Pane, ProjectItem, ToolbarItemLocation};
 
 use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
 
+// SUZURI: an open notebook follows its file on disk and reports conflicts with it.
+mod disk_sync;
+
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
 use serde_json;
@@ -109,6 +112,9 @@ pub struct NotebookEditor {
     kernel_specification: Option<KernelSpecification>,
     execution_requests: HashMap<String, CellId>,
     kernel_picker_handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>,
+    // SUZURI: begin. See `disk_sync`.
+    synced_contents: disk_sync::SyncedContents,
+    // SUZURI: end
 }
 
 enum SaveDestination {
@@ -229,7 +235,11 @@ impl NotebookEditor {
             kernel_specification: None,
             execution_requests: HashMap::default(),
             kernel_picker_handle: PopoverMenuHandle::default(),
+            // SUZURI: begin. See `disk_sync`.
+            synced_contents: disk_sync::SyncedContents::new(notebook_item.read(cx)),
         };
+        editor.watch_buffer(window, cx);
+        // SUZURI: end
         editor.launch_default_kernel(window, cx);
         editor.refresh_language(cx);
 
@@ -318,6 +328,8 @@ impl NotebookEditor {
 
     pub fn mark_as_saved(&mut self, cx: &mut Context<Self>) {
         self.original_cell_order = self.cell_order.clone();
+        // SUZURI: see `disk_sync`.
+        self.synced_contents.outputs_changed = false;
 
         for cell in self.cell_map.values() {
             match cell {
@@ -375,6 +387,10 @@ impl NotebookEditor {
                 .update(cx, |project, cx| project.open_buffer(project_path, cx))
                 .await?;
             buffer.update(cx, |buffer, cx| buffer.set_text(json, cx));
+            // SUZURI: begin. Keeps the notebook's own save from reading as a change on
+            // disk. The save goes on if the notebook was closed meanwhile.
+            this.update(cx, |this, cx| this.did_write_buffer(cx)).ok();
+            // SUZURI: end
 
             match destination {
                 SaveDestination::CurrentPath => {
@@ -788,6 +804,8 @@ impl NotebookEditor {
                 });
             }
         }
+        // SUZURI: see `disk_sync`.
+        self.outputs_changed(cx);
         cx.notify();
     }
 
@@ -1828,6 +1846,10 @@ pub struct NotebookItem {
     notebook: nbformat::v4::Notebook,
     // Store our version of the notebook in memory (cell_order, cell_map)
     id: ProjectEntryId,
+    // SUZURI: begin. See `disk_sync`.
+    buffer: Entity<language::Buffer>,
+    synced_version: clock::Global,
+    // SUZURI: end
 }
 
 impl project::ProjectItem for NotebookItem {
@@ -1894,11 +1916,14 @@ impl project::ProjectItem for NotebookItem {
                     })
                     .context("Entry not found")?;
 
-                Ok(cx.new(|_| NotebookItem {
+                // SUZURI: `buffer` and `synced_version`; see `disk_sync`.
+                Ok(cx.new(|cx| NotebookItem {
                     project_path: path,
                     languages,
                     notebook,
                     id,
+                    synced_version: buffer.read(cx).version(),
+                    buffer,
                 }))
             }))
         } else {
@@ -2107,60 +2132,24 @@ impl Item for NotebookEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let project_path = self.notebook_item.read(cx).project_path.clone();
-        let languages = self.languages.clone();
-        let notebook_language = self.notebook_language.clone();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let buffer = this
-                .update(cx, |this, cx| {
-                    this.project
-                        .update(cx, |project, cx| project.open_buffer(project_path, cx))
-                })?
-                .await?;
-
-            let file_content = buffer.read_with(cx, |buffer, _| buffer.text());
-
-            let mut json: serde_json::Value = serde_json::from_str(&file_content)?;
-            if let Some(cells) = json.get_mut("cells").and_then(|c| c.as_array_mut()) {
-                for cell in cells {
-                    if cell.get("id").is_none() {
-                        cell["id"] = serde_json::Value::String(Uuid::new_v4().to_string());
-                    }
-                }
-            }
-            let file_content = serde_json::to_string(&json)?;
-
-            let notebook = nbformat::parse_notebook(&file_content)
-                .context("Failed to parse notebook")
-                .and_then(upgrade_notebook)?;
-
-            this.update_in(cx, |this, window, cx| {
-                let mut cell_order = vec![];
-                let mut cell_map = HashMap::default();
-
-                for cell in notebook.cells.iter() {
-                    let cell_id = cell.id();
-                    cell_order.push(cell_id.clone());
-                    let cell_entity =
-                        Cell::load(cell, &languages, notebook_language.clone(), window, cx);
-                    cell_map.insert(cell_id.clone(), cell_entity);
-                }
-
-                this.cell_order = cell_order.clone();
-                this.original_cell_order = cell_order;
-                this.cell_map = cell_map;
-                this.cell_list =
-                    ListState::new(this.cell_order.len(), gpui::ListAlignment::Top, px(1000.));
-                cx.notify();
-            })?;
-
-            Ok(())
-        })
+        // SUZURI: upstream's body reloads from a buffer it never refreshes, and the
+        // cells it creates cannot be run.
+        self.reload_from_disk(project, window, cx)
     }
 
+    // SUZURI: begin. See `disk_sync`.
+    fn has_conflict(&self, cx: &App) -> bool {
+        self.is_out_of_sync(cx)
+    }
+
+    fn to_item_events(_: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
+        f(ItemEvent::UpdateTab);
+    }
+    // SUZURI: end
+
     fn is_dirty(&self, cx: &App) -> bool {
-        self.has_structural_changes() || self.has_content_changes(cx)
+        // SUZURI: the last condition; see `disk_sync`.
+        self.has_structural_changes() || self.has_content_changes(cx) || self.has_unsaved_run(cx)
     }
 }
 
@@ -2227,6 +2216,8 @@ impl KernelSession for NotebookEditor {
                     cell.update(cx, |cell, cx| {
                         cell.handle_message(message, window, cx);
                     });
+                    // SUZURI: see `disk_sync`.
+                    self.outputs_changed(cx);
                 }
             }
         }

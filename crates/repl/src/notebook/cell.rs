@@ -805,7 +805,9 @@ impl CodeCell {
 
             editor.disable_mouse_wheel_zoom();
             editor.disable_scrollbars_and_minimap(window, cx);
-            editor.set_text(source.clone(), window, cx);
+            // SUZURI: upstream sets the buffer's text to what it already is here, which
+            // counted as an edit: closing an untouched notebook then saved it, over
+            // whatever had been written to the file meanwhile.
             editor.set_show_gutter(false, cx);
             editor.set_use_modal_editing(true);
             editor
