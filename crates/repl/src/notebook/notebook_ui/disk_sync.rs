@@ -524,6 +524,32 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_overwriting_resolves_the_conflict(cx: &mut TestAppContext) {
+        let (fs, project, notebook, cx) = open_notebook(notebook_json(&["one"], true), cx).await;
+        edit_cell(&notebook, 0, "mine", cx);
+        write_as_agent(&fs, &notebook_json(&["agent"], true), cx).await;
+        assert_eq!(state(&notebook, cx), (true, true));
+
+        notebook
+            .update_in(cx, |notebook, window, cx| {
+                notebook.save(SaveOptions::default(), project, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(state(&notebook, cx), (false, false));
+        let saved = fs.load(Path::new(NOTEBOOK_PATH)).await.unwrap();
+        assert!(
+            saved.contains("mine") && !saved.contains("agent"),
+            "{saved}"
+        );
+
+        write_as_agent(&fs, &notebook_json(&["agent again"], true), cx).await;
+        assert_eq!(sources(&notebook, cx), ["agent again"]);
+        assert_eq!(state(&notebook, cx), (false, false));
+    }
+
+    #[gpui::test]
     async fn test_saving_is_not_a_change_on_disk(cx: &mut TestAppContext) {
         let (fs, project, notebook, cx) =
             open_notebook(notebook_json(&["one", "two"], true), cx).await;
