@@ -109,10 +109,11 @@ impl LspInstaller for MarkdownOxideLspAdapter {
         version: GitHubLspBinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
 
-        async move {
+        cx.background_executor().spawn(async move {
             let GitHubLspBinaryVersion {
                 url,
                 digest: expected_digest,
@@ -182,13 +183,14 @@ impl LspInstaller for MarkdownOxideLspAdapter {
             .await?;
 
             Ok(binary)
-        }
+        })
     }
 
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         _: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         maybe!(async {
             let mut last_version_dir = None;

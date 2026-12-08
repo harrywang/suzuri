@@ -207,8 +207,7 @@ pub(crate) fn mermaid_theme(cx: &App) -> mermaid_render::MermaidTheme {
     let is_dark = !cx.theme().appearance.is_light();
 
     let players = cx.theme().players();
-    let git_branch_colors = std::array::from_fn(|i| players.0[i % players.0.len()].cursor);
-    let git_branch_label_colors = git_branch_colors.map(mermaid_render::text_color_for_background);
+    let mut accents = players.0.iter().map(|player| player.cursor).cycle();
 
     mermaid_render::MermaidTheme {
         dark_mode: is_dark,
@@ -218,35 +217,12 @@ pub(crate) fn mermaid_theme(cx: &App) -> mermaid_render::MermaidTheme {
         )
         .to_string(),
         background: colors.editor_background,
-        primary_color: colors.surface_background,
-        primary_text_color: colors.text,
-        primary_border_color: colors.border,
-        secondary_color: colors.element_background,
-        tertiary_color: colors.ghost_element_hover,
-        line_color: colors.border,
-        text_color: colors.text,
-        edge_label_background: colors.editor_background,
-        cluster_background: colors.panel_background,
-        cluster_border: colors.border_variant,
-        note_background: colors.surface_background,
-        note_border: colors.border_variant,
-        actor_background: colors.element_background,
-        actor_border: colors.border,
-        activation_background: colors.ghost_element_hover,
-        activation_border: colors.border,
-        git_branch_colors,
-        git_branch_label_colors,
-        er_attr_bg_odd: colors.surface_background,
-        er_attr_bg_even: colors.element_background,
-        error_color: cx.theme().status().error,
-        warning_color: cx.theme().status().warning,
-        accent_colors: players
-            .0
-            .iter()
-            .map(|player| mermaid_render::AccentColor {
-                foreground: player.cursor,
-                background: player.background,
-            })
-            .collect(),
+        surface: colors.surface_background,
+        container: colors.panel_background,
+        border: colors.border,
+        text: colors.text,
+        error: cx.theme().status().error,
+        warning: cx.theme().status().warning,
+        accents: std::array::from_fn(|_| accents.next().unwrap_or(colors.text_accent)),
     }
 }

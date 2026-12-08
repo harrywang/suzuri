@@ -409,10 +409,13 @@ mod remote_tests {
         let headless = server_cx.new(|cx| {
             HeadlessProject::new(
                 HeadlessAppState {
-                    session: server_session,
+                    session: server_session.clone(),
                     fs: server_fs.clone(),
                     http_client: Arc::new(http_client::BlockedHttpClient),
-                    node_runtime: node_runtime::NodeRuntime::unavailable(),
+                    managed_resources: HeadlessProject::create_managed_resources(
+                        server_session.clone(),
+                        cx,
+                    ),
                     languages: Arc::new(language::LanguageRegistry::new(
                         cx.background_executor().clone(),
                     )),
@@ -442,11 +445,12 @@ mod remote_tests {
         let languages = Arc::new(language::LanguageRegistry::test(cx.executor()));
         let client_fs = FakeFs::new(cx.executor());
         cx.update(|cx| Project::init(&client, cx));
+        let managed_resources = cx.new(|_| managed_resources::ManagedResourceStore::default());
         let project = cx.update(|cx| {
             Project::remote(
                 remote_client,
                 client,
-                node_runtime::NodeRuntime::unavailable(),
+                managed_resources,
                 user_store,
                 languages,
                 client_fs,
