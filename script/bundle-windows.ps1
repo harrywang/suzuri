@@ -321,7 +321,7 @@ function BuildInstaller {
             $appDisplayName = "Suzuri"
             $appSetupName = "suzuri-windows-$Architecture"
             # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Dev-Instance-Mutex"
+            $appMutex = "Zed-Editor-Dev-Instance-Mutex"
             $appExeName = "Zed"
             $regValueName = "ZedDev"
             $appUserId = "ZedIndustries.Zed.Dev"

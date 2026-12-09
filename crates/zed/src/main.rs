@@ -362,8 +362,13 @@ fn main() {
 
     let (open_listener, mut open_rx) = OpenListener::new();
 
-    let failed_single_instance_check = if *zed_env_vars::ZED_STATELESS
-        || *release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev
+    // SUZURI: shipped builds are Dev (`ZED_BUNDLE` set) and need the instance
+    // handoff on Windows and Linux, or every file opened from the desktop starts
+    // a second process (#229). macOS stays skipped: Launch Services already
+    // routes opens to the running app, and a test bundle must run beside it.
+    let skip_single_instance_check = *release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev
+        && (option_env!("ZED_BUNDLE").is_none() || cfg!(target_os = "macos"));
+    let failed_single_instance_check = if *zed_env_vars::ZED_STATELESS || skip_single_instance_check
     {
         false
     } else {
