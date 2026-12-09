@@ -22,6 +22,9 @@ merman = { workspace = true, features = [
     "all-diagrams",
     "layout-cytoscape",
     "layout-dagre",
+    # SUZURI: Mermaid's own "layered" layout, the license-compatible stand-in for ELK
+    # (EPL-2.0, which GPL builds cannot ship). See harrywang/suzuri#227.
+    "layout-layered",
     "svg",
 ] }
 serde_json.workspace = true
