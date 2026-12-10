@@ -8389,10 +8389,10 @@ async fn test_remote_relative_markdown_link_renders_pdf(
     let _headless = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session,
+                session: session.clone(),
                 fs: server_fs.clone(),
                 http_client: Arc::new(http_client::BlockedHttpClient),
-                node_runtime: node_runtime::NodeRuntime::unavailable(),
+                managed_resources: HeadlessProject::create_managed_resources(session, cx),
                 languages: Arc::new(language::LanguageRegistry::new(
                     cx.background_executor().clone(),
                 )),
@@ -8417,10 +8417,11 @@ async fn test_remote_relative_markdown_link_renders_pdf(
         );
         project::Project::init(&client, cx);
         let user_store = cx.new(|cx| client::UserStore::new(client.clone(), cx));
+        let managed_resources = cx.new(|_| managed_resources::ManagedResourceStore::default());
         project::Project::remote(
             remote_client,
             client,
-            node_runtime::NodeRuntime::unavailable(),
+            managed_resources,
             user_store,
             languages,
             client_fs,

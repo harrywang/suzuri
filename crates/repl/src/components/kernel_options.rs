@@ -149,7 +149,7 @@ pub struct KernelPickerDelegate {
     filtered_entries: Vec<KernelPickerEntry>,
     selected_kernelspec: Option<KernelSpecification>,
     selected_index: usize,
-    on_select: OnSelect,
+    on_select: Rc<dyn Fn(KernelSpecification, &mut Window, &mut App)>,
 }
 
 impl<T, TT> KernelSelector<T, TT>
@@ -483,56 +483,65 @@ where
     T: PopoverTrigger + ButtonCommon,
     TT: Fn(&mut Window, &mut App) -> AnyView + 'static,
 {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let store = ReplStore::global(cx);
         store.update(cx, |store, cx| store.ensure_kernelspecs(cx));
-
+        let on_select: Rc<dyn Fn(KernelSpecification, &mut Window, &mut App)> =
+            self.on_select.into();
         let worktree_id = self.worktree_id;
-        let all_entries = build_grouped_entries(store.read(cx), worktree_id);
-        let selected_kernelspec = store.read(cx).active_kernelspec(worktree_id, None, cx);
-        let selected_index = all_entries
-            .iter()
-            .position(|entry| {
-                if let KernelPickerEntry::Kernel { spec, .. } = entry {
-                    selected_kernelspec.as_ref() == Some(spec)
-                } else {
-                    false
-                }
-            })
-            .unwrap_or_else(|| KernelPickerDelegate::first_selectable_index(&all_entries));
-
-        let delegate = KernelPickerDelegate {
-            on_select: self.on_select,
-            all_entries: all_entries.clone(),
-            filtered_entries: all_entries,
-            selected_kernelspec,
-            selected_index,
-        };
-
-        let picker_view = cx.new(|cx: &mut Context<Picker<KernelPickerDelegate>>| {
-            // The popover keeps this entity until it is dismissed, so a kernel list
-            // that changes while it is open (a rescan from `on_open`, an ipykernel
-            // install finishing) has to be pushed into it.
-            cx.observe_in(&store, window, move |picker, store, window, cx| {
-                let highlighted = picker
-                    .delegate
-                    .spec_at(picker.delegate.selected_index)
-                    .cloned();
-                picker.delegate.all_entries = build_grouped_entries(store.read(cx), worktree_id);
-                picker.refresh(window, cx);
-                if let Some(index) = highlighted.and_then(|spec| picker.delegate.index_of(&spec)) {
-                    picker.set_selected_index(index, None, true, window, cx);
-                }
-            })
-            .detach();
-
-            Picker::list(delegate, window, cx)
-                .list_measure_all()
-                .popover()
-        });
 
         PopoverMenu::new("kernel-switcher")
-            .menu(move |_window, _cx| Some(picker_view.clone()))
+            .menu(move |window, cx| {
+                let store = ReplStore::global(cx);
+                let store = store.read(cx);
+
+                let all_entries = build_grouped_entries(store, worktree_id);
+                let selected_kernelspec = store.active_kernelspec(worktree_id, None, cx);
+                let selected_index = all_entries
+                    .iter()
+                    .position(|entry| {
+                        if let KernelPickerEntry::Kernel { spec, .. } = entry {
+                            selected_kernelspec.as_ref() == Some(spec)
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or_else(|| KernelPickerDelegate::first_selectable_index(&all_entries));
+
+                let delegate = KernelPickerDelegate {
+                    on_select: on_select.clone(),
+                    all_entries: all_entries.clone(),
+                    filtered_entries: all_entries,
+                    selected_kernelspec,
+                    selected_index,
+                };
+
+                let store = ReplStore::global(cx);
+                Some(cx.new(|cx: &mut Context<Picker<KernelPickerDelegate>>| {
+                    // The popover keeps this entity until it is dismissed, so a kernel list
+                    // that changes while it is open (a rescan from `on_open`, an ipykernel
+                    // install finishing) has to be pushed into it.
+                    cx.observe_in(&store, window, move |picker, store, window, cx| {
+                        let highlighted = picker
+                            .delegate
+                            .spec_at(picker.delegate.selected_index)
+                            .cloned();
+                        picker.delegate.all_entries =
+                            build_grouped_entries(store.read(cx), worktree_id);
+                        picker.refresh(window, cx);
+                        if let Some(index) =
+                            highlighted.and_then(|spec| picker.delegate.index_of(&spec))
+                        {
+                            picker.set_selected_index(index, None, true, window, cx);
+                        }
+                    })
+                    .detach();
+
+                    Picker::list(delegate, window, cx)
+                        .list_measure_all()
+                        .popover()
+                }))
+            })
             .trigger_with_tooltip(self.trigger, self.tooltip)
             .attach(gpui::Anchor::BottomLeft)
             .when_some(self.handle, |menu, handle| menu.with_handle(handle))
