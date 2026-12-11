@@ -200,26 +200,33 @@ impl NativeRunningKernel {
             let session_id = Uuid::new_v4().to_string();
 
             let connect = async {
-                let iopub_socket =
-                    jupyter_zmq_client::create_client_iopub_connection(&connection_info, "", &session_id)
-                        .await?;
-                let control_socket =
-                    jupyter_zmq_client::create_client_control_connection(&connection_info, &session_id)
-                        .await?;
+                let iopub_socket = jupyter_zmq_client::create_client_iopub_connection(
+                    &connection_info,
+                    "",
+                    &session_id,
+                )
+                .await?;
+                let control_socket = jupyter_zmq_client::create_client_control_connection(
+                    &connection_info,
+                    &session_id,
+                )
+                .await?;
 
                 let peer_identity = jupyter_zmq_client::peer_identity_for_session(&session_id)?;
-                let shell_socket = jupyter_zmq_client::create_client_shell_connection_with_identity(
-                    &connection_info,
-                    &session_id,
-                    peer_identity.clone(),
-                )
-                .await?;
-                let stdin_socket = jupyter_zmq_client::create_client_stdin_connection_with_identity(
-                    &connection_info,
-                    &session_id,
-                    peer_identity,
-                )
-                .await?;
+                let shell_socket =
+                    jupyter_zmq_client::create_client_shell_connection_with_identity(
+                        &connection_info,
+                        &session_id,
+                        peer_identity.clone(),
+                    )
+                    .await?;
+                let stdin_socket =
+                    jupyter_zmq_client::create_client_stdin_connection_with_identity(
+                        &connection_info,
+                        &session_id,
+                        peer_identity,
+                    )
+                    .await?;
                 anyhow::Ok((iopub_socket, control_socket, shell_socket, stdin_socket))
             };
 

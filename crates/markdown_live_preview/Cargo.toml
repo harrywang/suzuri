@@ -65,7 +65,7 @@ client = { workspace = true, features = ["test-support"] }
 clock = { workspace = true, features = ["test-support"] }
 extension.workspace = true
 http_client = { workspace = true, features = ["test-support"] }
-node_runtime = { workspace = true, features = ["test-support"] }
+managed_resources.workspace = true
 pdf_viewer.workspace = true
 release_channel.workspace = true
 remote = { workspace = true, features = ["test-support"] }

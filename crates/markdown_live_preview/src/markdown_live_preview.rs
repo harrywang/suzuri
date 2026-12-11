@@ -2374,7 +2374,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 render_frontmatter_block(weak_editor.clone(), marker.range.clone(), source.clone())
             }
             BlockRenderKind::Embed { target, section } => {
-                let state = embed.clone().unwrap_or(EmbedState::Missing);
+                let state = embed.unwrap_or(EmbedState::Missing);
                 let body = match &state {
                     EmbedState::Ready { body, .. } => Some(cx.new(|cx| {
                         Markdown::new_with_options(
@@ -9761,12 +9761,12 @@ impl Extraction<'_> {
                         continue;
                     }
                     let inner = range.start + 1..range.end - 1;
-                    match self.text.get(inner.clone()).map(str::trim) {
+                    match self.text.get(inner).map(str::trim) {
                         // `<https://..>` opens like any other link; the
                         // angle brackets are its only syntax.
                         Some(url) if node.kind() == "uri_autolink" && !url.is_empty() => {
                             self.inline.push(InlineMarker {
-                                range: self.anchor_range(range.clone()),
+                                range: self.anchor_range(range),
                                 kind: InlineKind::Link {
                                     destination: LinkDestination::Markdown(SharedString::from(
                                         url.to_string(),
@@ -9777,7 +9777,7 @@ impl Extraction<'_> {
                         }
                         _ => {
                             self.hide(range.start..range.start + 1, range.clone());
-                            self.hide(range.end - 1..range.end, range.clone());
+                            self.hide(range.end - 1..range.end, range);
                         }
                     }
                 }
@@ -10016,7 +10016,7 @@ impl Extraction<'_> {
 
                 let reveal = start..end;
                 self.hide(start..start + 1, reveal.clone());
-                self.hide(end - 1..end, reveal.clone());
+                self.hide(end - 1..end, reveal);
                 self.citation_groups.push(self.anchor_range(start..end));
                 for key in keys {
                     let range = self.anchor_range(start + 1 + key.start..start + 1 + key.end);

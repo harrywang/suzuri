@@ -374,7 +374,7 @@ pub trait RenderableCell: Render {
 
         div()
             .relative()
-            .h_full()
+            .self_stretch()
             .w(px(GUTTER_WIDTH))
             .child(
                 div()
@@ -1034,7 +1034,7 @@ impl CodeCell {
 
         div()
             .relative()
-            .h_full()
+            .self_stretch()
             .w(px(GUTTER_WIDTH))
             .child(
                 div()
@@ -1136,7 +1136,7 @@ impl RenderableCell for CodeCell {
 
         div()
             .relative()
-            .h_full()
+            .self_stretch()
             .w(px(GUTTER_WIDTH))
             .child(
                 div()

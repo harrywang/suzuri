@@ -26,6 +26,7 @@ The fork's own changes are small and additive:
 | Area | Files |
 | --- | --- |
 | Live preview (the feature) | `crates/markdown_live_preview/` |
+| Mermaid's `layered` layout, the stand-in for ELK, whose EPL-2.0 port a GPL build cannot ship (#227). `test_mermaid_layered_layout_is_available` fails if a merge drops it | `crates/mermaid_render/Cargo.toml` (one feature) |
 | LaTeX math rendering for live preview | `crates/math_render/` |
 | PDF viewer (adopted from zed#51040) | `crates/pdf_viewer/` |
 | Live Typst/LaTeX preview | `crates/typeset_preview/` |
@@ -87,12 +88,12 @@ macOS with `Too many open files (os error 24)`.
 Other checks CI runs: `./script/prettier`, `./script/check-todos`, `./script/check-keymaps`.
 `docs/` is upstream Zed's mdBook (vendor; must pass Prettier at 80 cols:
 `cd docs && npx prettier --write src/`). **Suzuri's own user docs are not in this repo.**
-They live in [suzuri-docs](https://github.com/harrywang/suzuri-docs) (cloned at
-`../suzuri-docs`), MDX pages under `content/docs/` (`writing/`, `typesetting/`, `reading/`,
-`reference/keybindings.mdx`, `reference/settings.mdx`). A user-facing fork feature
-documents there, with its own PR in that repo.
-The suzuri.ai site ([suzuri.ai](https://github.com/harrywang/suzuri.ai), cloned at
-`../suzuri.ai`) shows screenshots of the app. Take them from the vaults in
+They live in the suzuri.ai site repo ([suzuri.ai](https://github.com/harrywang/suzuri.ai),
+cloned at `../suzuri.ai`) under `docs/`, MDX pages in `docs/content/docs/` (`writing/`,
+`typesetting/`, `reading/`, `reference/keybindings.mdx`, `reference/settings.mdx`). The
+separate suzuri-docs repo is archived and read-only. A user-facing fork feature documents
+there, with its own PR in that repo.
+The same site shows screenshots of the app. Take them from the vaults in
 `../suzuri-testbed/screenshots/` with its `open.sh` and `capture.sh`, never from a
 personal folder, so a retake after a UI change matches the rest; its README lists the traps.
 Visual regression tests: `cargo run -p zed --bin zed-visual-test-runner --features visual-tests`
@@ -309,7 +310,7 @@ the local copy once a merge brings the patch back as vendor code, and clear the 
 | --- | --- | --- |
 | Notebook save destroyed rich outputs (`display_data` images, HTML tables, JSON) and rewrote `execute_result` as `display_data`; cell source also gained a trailing newline, churning every cell | `crates/repl/src/notebook/cell.rs`, `crates/repl/src/outputs.rs` | [zed#63064](https://github.com/zed-industries/zed/pull/63064) |
 | Kernel picker offered an `ipykernel` install for externally managed interpreters, where no installer can succeed, and the failure toast showed uv's trailing `hint:` instead of the reason | `crates/repl/src/kernels/mod.rs`, `crates/repl/src/repl_editor.rs`, `crates/repl/src/components/kernel_options.rs` | [zed#63086](https://github.com/zed-industries/zed/pull/63086) (closed by us to fit the three-PR cap; to resubmit) |
-| Kernel picker showed a stale Python environment list: it was scanned once when the notebook opened, so a `.venv` created afterwards never appeared until the tab was reopened. The picker now rescans on open and updates in place | `crates/repl/src/components/kernel_options.rs`, `crates/repl/src/notebook/notebook_ui.rs`, `crates/zed/src/zed/quick_action_bar/repl_menu.rs` | [zed#64170](https://github.com/zed-industries/zed/pull/64170) (closed by us to fit the three-PR cap; to resubmit) |
+| Kernel picker showed a stale Python environment list: it was scanned once when the notebook opened, so a `.venv` created afterwards never appeared until the tab was reopened. The picker now rescans on open and updates in place. Since the 2026-12-08 merge the store observer lives inside upstream's lazily built picker ([zed#67825](https://github.com/zed-industries/zed/pull/67825)), so the local copy is no longer the PR's diff: rebuild a resubmission on #67825 | `crates/repl/src/components/kernel_options.rs`, `crates/repl/src/notebook/notebook_ui.rs`, `crates/zed/src/zed/quick_action_bar/repl_menu.rs` | [zed#64170](https://github.com/zed-industries/zed/pull/64170) (closed by us to fit the three-PR cap; to resubmit) |
 | Kernel picker buried the project's own `.venv` among global interpreters (sorted by ipykernel presence, then name). Environments inside the worktree now sort first. The cherry-pick's test fixture gained `can_install_ipykernel` to compile against the #63086 carry; take upstream's version when either lands | `crates/repl/src/kernels/mod.rs`, `crates/repl/src/components/kernel_options.rs` | [zed#64187](https://github.com/zed-industries/zed/pull/64187) (closed by us to fit the three-PR cap; to resubmit) |
 | Notebook and REPL image outputs (matplotlib charts) kept their pixel width, capped only by `repl.max_columns`, so a pane narrower than the image clipped it on the right instead of scaling it down. Carried as suzuri#74, the same diff squash-merged | `crates/repl/src/outputs/image.rs` | [zed#64349](https://github.com/zed-industries/zed/pull/64349) |
 | Running a notebook cell while its kernel was still starting failed with "the kernel is still starting" and the request was dropped, so the cell never ran even once the kernel came up. The notebook now queues the request behind the launch task, a second copy of what `Session::execute` already does. **The PR was closed** (per-contributor PR limit), and the copy is exactly the duplication the redesign below removes, so it stays fork-local until then | `crates/repl/src/notebook/notebook_ui.rs` | [zed#64274](https://github.com/zed-industries/zed/pull/64274) (closed) |
@@ -401,7 +402,7 @@ The chain is spread across crates and the compiler only catches part of it:
    missing field is a compile error here.
 4. `assets/settings/default.json` — the default value plus its user-facing comment.
 5. `crates/settings_ui/src/page_data.rs` if it should appear in the settings UI, and
-   `content/docs/reference/settings.mdx` in suzuri-docs if it should be documented.
+   `docs/content/docs/reference/settings.mdx` in `../suzuri.ai` if it should be documented.
 
 ## Cutting a release
 
@@ -417,7 +418,7 @@ To release:
 1. Bump `SUZURI_VERSION` in `crates/suzuri_update/src/suzuri_update.rs`.
 2. Tag `suzuri-v<that same version>` and push the tag.
 3. Once the release publishes, run `/update-log` in `../suzuri.ai`, and check that every
-   user-facing feature since the previous tag has a page in `../suzuri-docs`.
+   user-facing feature since the previous tag has a page in `../suzuri.ai/docs`.
 
 The two must agree: `SUZURI_VERSION` is what a running build compares against the
 newest GitHub release, so a tag ahead of the constant ships a build that never
