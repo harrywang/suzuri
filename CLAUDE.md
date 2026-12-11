@@ -458,6 +458,15 @@ folder is `suzuri.app`. All hunks are tagged `SUZURI:`. The macOS install rsyncs
 over the running bundle with no rollback, exactly as Zed does; the DMGs are
 Developer ID signed and notarized, so the result passes Gatekeeper.
 
+**Single instance.** Upstream skips the single-instance check on the Dev channel, so a
+shipped Suzuri on Windows and Linux opened a second process for every file opened from
+the desktop (#229). The `SUZURI:` hunk in `crates/zed/src/main.rs` runs it when
+`ZED_BUNDLE` is set, except on macOS, where Launch Services already routes opens and a
+test bundle must be able to run beside the installed app. The Windows installer's Dev
+`$appMutex` in `script/bundle-windows.ps1` is the runtime name,
+`Zed-Editor-Dev-Instance-Mutex`. Upstream's names for the other channels do not match
+their runtime names, so do not copy theirs back in a merge.
+
 ## Crash recovery
 
 The dev channel installs no crash handler (`should_install_crash_handler` is false), so
