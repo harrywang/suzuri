@@ -88,12 +88,12 @@ macOS with `Too many open files (os error 24)`.
 Other checks CI runs: `./script/prettier`, `./script/check-todos`, `./script/check-keymaps`.
 `docs/` is upstream Zed's mdBook (vendor; must pass Prettier at 80 cols:
 `cd docs && npx prettier --write src/`). **Suzuri's own user docs are not in this repo.**
-They live in [suzuri-docs](https://github.com/harrywang/suzuri-docs) (cloned at
-`../suzuri-docs`), MDX pages under `content/docs/` (`writing/`, `typesetting/`, `reading/`,
-`reference/keybindings.mdx`, `reference/settings.mdx`). A user-facing fork feature
-documents there, with its own PR in that repo.
-The suzuri.ai site ([suzuri.ai](https://github.com/harrywang/suzuri.ai), cloned at
-`../suzuri.ai`) shows screenshots of the app. Take them from the vaults in
+They live in the suzuri.ai site repo ([suzuri.ai](https://github.com/harrywang/suzuri.ai),
+cloned at `../suzuri.ai`) under `docs/`, MDX pages in `docs/content/docs/` (`writing/`,
+`typesetting/`, `reading/`, `reference/keybindings.mdx`, `reference/settings.mdx`). The
+separate suzuri-docs repo is archived and read-only. A user-facing fork feature documents
+there, with its own PR in that repo.
+The same site shows screenshots of the app. Take them from the vaults in
 `../suzuri-testbed/screenshots/` with its `open.sh` and `capture.sh`, never from a
 personal folder, so a retake after a UI change matches the rest; its README lists the traps.
 Visual regression tests: `cargo run -p zed --bin zed-visual-test-runner --features visual-tests`
@@ -402,7 +402,7 @@ The chain is spread across crates and the compiler only catches part of it:
    missing field is a compile error here.
 4. `assets/settings/default.json` — the default value plus its user-facing comment.
 5. `crates/settings_ui/src/page_data.rs` if it should appear in the settings UI, and
-   `content/docs/reference/settings.mdx` in suzuri-docs if it should be documented.
+   `docs/content/docs/reference/settings.mdx` in `../suzuri.ai` if it should be documented.
 
 ## Cutting a release
 
@@ -418,7 +418,7 @@ To release:
 1. Bump `SUZURI_VERSION` in `crates/suzuri_update/src/suzuri_update.rs`.
 2. Tag `suzuri-v<that same version>` and push the tag.
 3. Once the release publishes, run `/update-log` in `../suzuri.ai`, and check that every
-   user-facing feature since the previous tag has a page in `../suzuri-docs`.
+   user-facing feature since the previous tag has a page in `../suzuri.ai/docs`.
 
 The two must agree: `SUZURI_VERSION` is what a running build compares against the
 newest GitHub release, so a tag ahead of the constant ships a build that never
