@@ -1256,7 +1256,6 @@ impl Render for PdfViewer {
         let vp_w: f32 = self.scroll_handle.bounds().size.width.into();
         let vp_w = if vp_w > 0.0 { vp_w } else { 600.0 };
 
-        let zoom_percent = (self.zoom_level * 100.0).round() as u32;
         let page_count = self.page_count();
         // The box follows scrolling until someone types a different number
         // into it. Focus alone does not freeze it: scrolling never moves focus
@@ -1286,9 +1285,6 @@ impl Render for PdfViewer {
                 });
             }
         }
-        let page_digits = page_count.max(1).to_string().len() as f32;
-        let page_box_width = px(page_digits * 9.0 + 30.0);
-
         // Keys like space and `j` navigate only while the page box is not
         // being typed in, the same `not_editing` convention the panels use.
         let mut key_context = KeyContext::default();
@@ -1328,42 +1324,6 @@ impl Render for PdfViewer {
             .flex_1()
             .min_h_0()
             .bg(cx.theme().colors().editor_background)
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .gap_1()
-                    .when(page_count == 0, |row| {
-                        row.child(Label::new("Loading...").size(LabelSize::Small))
-                    })
-                    .when(page_count > 0, |row| {
-                        row.child(Label::new("Page").size(LabelSize::Small))
-                            .child(
-                                div()
-                                    .id("pdf-page-input")
-                                    // Enter and Escape reach the box as menu
-                                    // actions; listening here rather than on
-                                    // the root keeps them from firing while the
-                                    // pages have focus.
-                                    .on_action(cx.listener(Self::confirm_page))
-                                    .on_action(cx.listener(Self::cancel_page))
-                                    .w(page_box_width)
-                                    .px_1()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(cx.theme().colors().border)
-                                    .bg(cx.theme().colors().editor_background)
-                                    .text_ui_sm(cx)
-                                    .child(self.page_input.clone()),
-                            )
-                            .child(
-                                Label::new(format!("of {page_count}  ·  {zoom_percent}%"))
-                                    .size(LabelSize::Small),
-                            )
-                    }),
-            )
             // The scrollbar hangs off a wrapper, not the scroll container: a
             // child of the container is painted at the scroll offset, so the
             // thumb scrolled away with the first page and its track's hit area
@@ -1671,6 +1631,24 @@ mod navigation_tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use project::{ProjectItem as _, ProjectPath};
     use serde_json::json;
+    use workspace::{ToolbarItemView as _, item::ItemHandle};
+
+    struct PdfViewerTestView {
+        viewer: Entity<PdfViewer>,
+        toolbar: Entity<PdfViewToolbarControls>,
+    }
+
+    impl Render for PdfViewerTestView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let toolbar = self.toolbar.update(cx, |toolbar, cx| {
+                toolbar.render(window, cx).into_any_element()
+            });
+            v_flex()
+                .size_full()
+                .child(toolbar)
+                .child(self.viewer.clone())
+        }
+    }
 
     /// A document of `page_count` blank Letter pages, with a cross-reference
     /// table whose offsets are real.
@@ -1762,8 +1740,18 @@ mod navigation_tests {
             .await
             .expect("the PDF loads");
 
-        let (viewer, cx) =
-            cx.add_window_view(|window, cx| PdfViewer::new(item, project, window, cx));
+        let (test_view, cx) = cx.add_window_view(|window, cx| {
+            let viewer = cx.new(|cx| PdfViewer::new(item, project, window, cx));
+            let toolbar = cx.new(|_| PdfViewToolbarControls::new());
+            PdfViewerTestView { viewer, toolbar }
+        });
+        let viewer = test_view.read_with(cx, |test_view, _| test_view.viewer.clone());
+        let toolbar = test_view.read_with(cx, |test_view, _| test_view.toolbar.clone());
+        cx.update(|window, cx| {
+            toolbar.update(cx, |toolbar, cx| {
+                toolbar.set_active_pane_item(Some(&viewer as &dyn ItemHandle), window, cx);
+            });
+        });
         cx.run_until_parked();
         viewer.update_in(cx, |viewer, window, cx| {
             window.focus(&viewer.focus_handle, cx);

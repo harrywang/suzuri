@@ -3,7 +3,7 @@ use ui::prelude::*;
 use ui::{IconButton, IconName, IconSize, Tooltip};
 use workspace::{ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, item::ItemHandle};
 
-use super::{CopyDocumentText, FitToView, PdfViewer, ResetZoom, ZoomIn, ZoomOut};
+use super::{CopyDocumentText, FitToView, GoToPage, PdfViewer, ResetZoom, ZoomIn, ZoomOut};
 
 pub struct PdfViewToolbarControls {
     pdf_view: Option<WeakEntity<PdfViewer>>,
@@ -27,9 +27,64 @@ impl Render for PdfViewToolbarControls {
 
         let zoom_level = pdf_view.read(cx).zoom_level;
         let zoom_percentage = format!("{}%", (zoom_level * 100.0).round() as i32);
+        let page_count = pdf_view.read(cx).page_count();
+        let page_digits = page_count.max(1).to_string().len() as f32;
+        let page_box_width = px(page_digits * 9.0 + 30.0);
 
         h_flex()
             .gap_1()
+            .when(page_count > 0, |row| {
+                let page_input = pdf_view.read(cx).page_input.clone();
+
+                row.child(Label::new("Page").size(LabelSize::Small))
+                    .child(
+                        div()
+                            .id("pdf-page-input")
+                            // Enter, Escape, and GoToPage reach the box as
+                            // actions. Listening here rather than on the
+                            // viewer root keeps them from firing while the
+                            // pages have focus.
+                            .on_action({
+                                let pdf_view = pdf_view.downgrade();
+                                move |action: &GoToPage, window, cx| {
+                                    if let Some(view) = pdf_view.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            this.go_to_page(action, window, cx);
+                                        });
+                                    }
+                                }
+                            })
+                            .on_action({
+                                let pdf_view = pdf_view.downgrade();
+                                move |action: &menu::Confirm, window, cx| {
+                                    if let Some(view) = pdf_view.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            this.confirm_page(action, window, cx);
+                                        });
+                                    }
+                                }
+                            })
+                            .on_action({
+                                let pdf_view = pdf_view.downgrade();
+                                move |action: &menu::Cancel, window, cx| {
+                                    if let Some(view) = pdf_view.upgrade() {
+                                        view.update(cx, |this, cx| {
+                                            this.cancel_page(action, window, cx);
+                                        });
+                                    }
+                                }
+                            })
+                            .w(page_box_width)
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(cx.theme().colors().border)
+                            .bg(cx.theme().colors().editor_background)
+                            .text_ui_sm(cx)
+                            .child(page_input),
+                    )
+                    .child(Label::new(format!("of {page_count}")).size(LabelSize::Small))
+            })
             .child(
                 IconButton::new("zoom-out", IconName::Dash)
                     .icon_size(IconSize::Small)
