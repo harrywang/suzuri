@@ -102,10 +102,14 @@ impl NotebookEditor {
         if stack.is_empty() {
             return false;
         }
+        // The notebook sees undo from every editor inside it, such as the kernel
+        // picker's query, and takes only those meant for its cells.
         let applies = match self.notebook_mode {
-            NotebookMode::Command => true,
+            NotebookMode::Command => self.focus_handle.is_focused(window),
             NotebookMode::Edit => {
-                self.cell_history.last_change.is_some()
+                self.selected_cell_editor(cx)
+                    .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
+                    && self.cell_history.last_change.is_some()
                     && self.cell_history.last_change == self.selected_cell_version(cx)
             }
         };
@@ -142,34 +146,47 @@ impl NotebookEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let focused_cell = self.cell_order.iter().find(|id| {
-            self.cell_map
-                .get(*id)
-                .and_then(|cell| cell.editor(cx))
-                .is_some_and(|editor| editor.focus_handle(cx).contains_focused(window, cx))
-        });
-        let focused_cell_survives = focused_cell.is_some_and(|id| state.cell_map.contains_key(id));
+        let mut scroll_top = self.cell_list.logical_scroll_top();
+        let topmost_cell = self.cell_order.get(scroll_top.item_ix).cloned();
 
         self.cell_order = state.cell_order;
         self.cell_map = state.cell_map;
-        let selected_index = state
-            .selected_cell
-            .and_then(|id| self.cell_order.iter().position(|other| *other == id))
-            .unwrap_or(self.selected_cell_index);
+        let index_of = |id: Option<CellId>| {
+            let id = id?;
+            self.cell_order.iter().position(|other| *other == id)
+        };
+        let selected_index = index_of(state.selected_cell).unwrap_or(self.selected_cell_index);
         self.selected_cell_index = selected_index.min(self.cell_order.len().saturating_sub(1));
+        // A topmost cell that is gone leaves `scroll_top` where it was, clamped.
+        scroll_top.item_ix = index_of(topmost_cell)
+            .unwrap_or(scroll_top.item_ix)
+            .min(self.cell_order.len().saturating_sub(1));
         self.cell_list.reset(self.cell_order.len());
+        self.cell_list.scroll_to(scroll_top);
         if !self.cell_order.is_empty() {
             self.cell_list
                 .scroll_to_reveal_item(self.selected_cell_index);
         }
-        // Undoing the insertion of the cell being edited takes its editor away, and
-        // with it the focus every notebook binding needs.
-        if matches!(self.notebook_mode, NotebookMode::Edit) && !focused_cell_survives {
-            self.notebook_mode = NotebookMode::Command;
-            window.focus(&self.focus_handle, cx);
+
+        // Selection moves to the cell the change was made on, so the focus follows
+        // it: typing must not go on in a cell other than the selected one. The cell
+        // being edited may also be gone, taking with it the focus every notebook
+        // binding needs.
+        if matches!(self.notebook_mode, NotebookMode::Edit) {
+            if self.selected_cell_editor(cx).is_some() {
+                self.enter_edit_mode(&EnterEditMode, window, cx);
+            } else {
+                self.notebook_mode = NotebookMode::Command;
+                window.focus(&self.focus_handle, cx);
+            }
         }
         cx.emit(());
         cx.notify();
+    }
+
+    fn selected_cell_editor(&self, cx: &App) -> Option<Entity<editor::Editor>> {
+        let id = self.cell_order.get(self.selected_cell_index)?;
+        self.cell_map.get(id)?.editor(cx).cloned()
     }
 
     fn selected_cell_version(&self, cx: &App) -> Option<(CellId, clock::Global)> {
@@ -209,8 +226,32 @@ mod tests {
         applied
     }
 
+    /// Selects a cell in command mode, with the notebook itself focused.
     fn select(notebook: &Entity<NotebookEditor>, index: usize, cx: &mut VisualTestContext) {
-        notebook.update(cx, |notebook, _| notebook.selected_cell_index = index);
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.selected_cell_index = index;
+            notebook.enter_command_mode(window, cx);
+        });
+    }
+
+    /// Selects a cell and focuses its editor.
+    fn edit(notebook: &Entity<NotebookEditor>, index: usize, cx: &mut VisualTestContext) {
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.selected_cell_index = index;
+            notebook.enter_edit_mode(&EnterEditMode, window, cx);
+        });
+    }
+
+    fn command_mode(notebook: &Entity<NotebookEditor>, cx: &mut VisualTestContext) {
+        notebook.update_in(cx, |notebook, window, cx| {
+            notebook.enter_command_mode(window, cx)
+        });
+    }
+
+    fn editor_is_focused(editor: &Entity<editor::Editor>, cx: &mut VisualTestContext) -> bool {
+        editor.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).is_focused(window)
+        })
     }
 
     fn selected_source(notebook: &Entity<NotebookEditor>, cx: &VisualTestContext) -> String {
@@ -295,7 +336,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_undoing_an_insert_while_editing_it_returns_to_command_mode(
+    async fn test_undoing_an_insert_while_editing_it_edits_the_cell_before(
         cx: &mut TestAppContext,
     ) {
         let (_, _, notebook, cx) = open_notebook(notebook_json(&["one"], true), cx).await;
@@ -306,27 +347,66 @@ mod tests {
         assert_eq!(sources(&notebook, cx), ["one", ""]);
         let new_editor = cell_editor(&notebook, 1, cx);
         assert!(
-            new_editor.update_in(cx, |editor, window, cx| editor
-                .focus_handle(cx)
-                .is_focused(window)),
+            editor_is_focused(&new_editor, cx),
             "a new cell opens for editing"
         );
 
         assert!(apply(&notebook, HistoryDirection::Undo, cx));
         assert_eq!(sources(&notebook, cx), ["one"]);
-        notebook.update_in(cx, |notebook, window, _| {
-            assert!(matches!(notebook.notebook_mode, NotebookMode::Command));
-            assert!(notebook.focus_handle.is_focused(window));
+        let first_editor = cell_editor(&notebook, 0, cx);
+        assert!(editor_is_focused(&first_editor, cx));
+        notebook.read_with(cx, |notebook, _| {
+            assert!(matches!(notebook.notebook_mode, NotebookMode::Edit));
         });
+    }
+
+    #[gpui::test]
+    async fn test_undo_from_outside_the_cells_is_left_alone(cx: &mut TestAppContext) {
+        let (_, _, notebook, cx) = open_notebook(notebook_json(&["one", "two"], true), cx).await;
+        select(&notebook, 0, cx);
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.move_cell_down(window, cx)
+        });
+        // Focus elsewhere inside the notebook, as in the kernel picker's query.
+        let _elsewhere = cx.update(|window, cx| {
+            let elsewhere = cx.focus_handle();
+            window.focus(&elsewhere, cx);
+            elsewhere
+        });
+        assert!(!apply(&notebook, HistoryDirection::Undo, cx));
+        assert_eq!(sources(&notebook, cx), ["two", "one"]);
+    }
+
+    #[gpui::test]
+    async fn test_undo_while_editing_moves_the_focus_with_the_selection(cx: &mut TestAppContext) {
+        let (_, _, notebook, cx) =
+            open_notebook(notebook_json(&["one", "two", "three"], true), cx).await;
+        select(&notebook, 2, cx);
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.delete_cell(window, cx)
+        });
+        edit(&notebook, 0, cx);
+        run(&notebook, cx, |notebook, window, cx| {
+            notebook.move_cell_down(window, cx)
+        });
+        assert_eq!(sources(&notebook, cx), ["two", "one"]);
+
+        // Undo the move, then the older delete, without leaving edit mode.
+        assert!(apply(&notebook, HistoryDirection::Undo, cx));
+        assert!(apply(&notebook, HistoryDirection::Undo, cx));
+        assert_eq!(sources(&notebook, cx), ["one", "two", "three"]);
+        assert_eq!(selected_source(&notebook, cx), "three");
+        let restored = cell_editor(&notebook, 2, cx);
+        assert!(
+            editor_is_focused(&restored, cx),
+            "typing goes on in the selected cell"
+        );
     }
 
     #[gpui::test]
     async fn test_edit_mode_undoes_text_once_the_cell_changes(cx: &mut TestAppContext) {
         let (_, _, notebook, cx) = open_notebook(notebook_json(&["one", "two"], true), cx).await;
-        select(&notebook, 0, cx);
-        notebook.update(cx, |notebook, _| {
-            notebook.notebook_mode = NotebookMode::Edit
-        });
+        edit(&notebook, 0, cx);
         run(&notebook, cx, |notebook, window, cx| {
             notebook.move_cell_down(window, cx)
         });
@@ -339,9 +419,7 @@ mod tests {
             "after typing, undo belongs to the cell's text"
         );
 
-        notebook.update(cx, |notebook, _| {
-            notebook.notebook_mode = NotebookMode::Command
-        });
+        command_mode(&notebook, cx);
         assert!(apply(&notebook, HistoryDirection::Undo, cx));
         assert_eq!(sources(&notebook, cx), ["one, edited", "two"]);
     }
@@ -349,10 +427,7 @@ mod tests {
     #[gpui::test]
     async fn test_edit_mode_undoes_a_move_right_after_it(cx: &mut TestAppContext) {
         let (_, _, notebook, cx) = open_notebook(notebook_json(&["one", "two"], true), cx).await;
-        select(&notebook, 0, cx);
-        notebook.update(cx, |notebook, _| {
-            notebook.notebook_mode = NotebookMode::Edit
-        });
+        edit(&notebook, 0, cx);
         run(&notebook, cx, |notebook, window, cx| {
             notebook.move_cell_down(window, cx)
         });
