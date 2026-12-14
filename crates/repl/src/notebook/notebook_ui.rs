@@ -31,6 +31,8 @@ use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
 
 // SUZURI: an open notebook follows its file on disk and reports conflicts with it.
 mod disk_sync;
+// SUZURI: undo and redo for moving, inserting and deleting cells.
+mod cell_history;
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -114,6 +116,7 @@ pub struct NotebookEditor {
     kernel_picker_handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>,
     // SUZURI: begin. See `disk_sync`.
     synced_contents: disk_sync::SyncedContents,
+    cell_history: cell_history::CellHistory,
     // SUZURI: end
 }
 
@@ -237,6 +240,7 @@ impl NotebookEditor {
             kernel_picker_handle: PopoverMenuHandle::default(),
             // SUZURI: begin. See `disk_sync`.
             synced_contents: disk_sync::SyncedContents::new(notebook_item.read(cx)),
+            cell_history: Default::default(),
         };
         editor.watch_buffer(window, cx);
         // SUZURI: end
@@ -956,6 +960,8 @@ impl NotebookEditor {
     }
 
     fn move_cell_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         println!("Move cell up triggered");
         if self.selected_cell_index > 0 {
             self.cell_order
@@ -966,6 +972,8 @@ impl NotebookEditor {
     }
 
     fn move_cell_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         println!("Move cell down triggered");
         if !self.cell_order.is_empty() && self.selected_cell_index < self.cell_order.len() - 1 {
             self.cell_order
@@ -976,6 +984,8 @@ impl NotebookEditor {
     }
 
     fn delete_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         if self.cell_order.is_empty() {
             return;
         }
@@ -1010,6 +1020,8 @@ impl NotebookEditor {
     }
 
     fn add_markdown_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         let new_cell_id: CellId = Uuid::new_v4().into();
         let languages = self.languages.clone();
         let metadata: nbformat::v4::CellMetadata =
@@ -1059,6 +1071,8 @@ impl NotebookEditor {
     }
 
     fn add_code_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // SUZURI: see `cell_history`.
+        self.begin_cells_change(cx);
         let new_cell_id: CellId = Uuid::new_v4().into();
         let languages = self.languages.clone();
         let notebook_language = self.notebook_language.clone();
@@ -1675,6 +1689,14 @@ impl Render for NotebookEditor {
             .size_full()
             .key_context(key_context)
             .track_focus(&self.focus_handle)
+            // SUZURI: begin. See `cell_history`.
+            .capture_action(cx.listener(|this, _: &editor::actions::Undo, window, cx| {
+                this.capture_history_action(cell_history::HistoryDirection::Undo, window, cx)
+            }))
+            .capture_action(cx.listener(|this, _: &editor::actions::Redo, window, cx| {
+                this.capture_history_action(cell_history::HistoryDirection::Redo, window, cx)
+            }))
+            // SUZURI: end
             .on_action(cx.listener(|this, _: &OpenNotebook, window, cx| {
                 this.open_notebook(&OpenNotebook, window, cx)
             }))
