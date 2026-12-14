@@ -1803,6 +1803,10 @@
   {
     "context": "NotebookEditor && notebook_mode == command",
     "bindings": {
+      // SUZURI: begin. Undo and redo for moving, inserting and deleting cells.
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      // SUZURI: end
       "enter": "notebook::EnterEditMode",
       "d d": "notebook::DeleteCell",
       "backspace": "notebook::DeleteCell",

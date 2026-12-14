@@ -44,6 +44,7 @@ The fork's own changes are small and additive:
 | Preview button for `.typ`/`.tex` | `crates/zed/src/zed/quick_action_bar/preview.rs` |
 | Document menu (formatting, citations, export; see "Document menu") and File → Export; new Suzuri items go in the fork-owned file, not `app_menus.rs` | `crates/zed/src/zed/app_menus/document_menu.rs`, `crates/zed/src/zed/app_menus.rs` (three tagged hunks) |
 | Jupyter notebooks enabled by default (temporary; see below) | `crates/feature_flags/src/flags.rs`, `crates/repl/src/notebook/notebook_ui.rs`, `crates/repl/src/repl_editor.rs` |
+| Notebook undo and redo for moving, inserting and deleting cells (see "Jupyter notebooks") | `crates/repl/src/notebook/notebook_ui/cell_history.rs`, `crates/repl/src/notebook/notebook_ui.rs` (one tagged line in each of the five cell operations, the capture listeners in `render`, the field), `disk_sync.rs` (history cleared on reload), `assets/keymaps/default-*.json` (command-mode bindings) |
 | Notebook markdown cells rendered by live preview, so they show math and the rest of what a note shows (see "Jupyter notebooks") | `crates/repl/src/notebook/cell.rs`, `crates/repl/Cargo.toml`, `crates/markdown_live_preview/src/markdown_live_preview.rs` (`reveal_source_only_while_focused`) |
 | Notebook cell list scrollbar, following the editor's `scrollbar.show` (see "Jupyter notebooks") | `crates/repl/src/notebook/notebook_ui.rs` (`cell_list`, and `measure_all` in `new`) |
 | In-app updates from GitHub releases (see "Cutting a release") | `crates/suzuri_update/`, `crates/auto_update/src/auto_update.rs` (`init`, `get_release_asset`, `release_notes_url`, the macOS and Linux installers), `crates/auto_update_ui/src/auto_update_ui.rs` (app name), `crates/release_channel/src/lib.rs` (`poll_for_updates`) |
@@ -347,6 +348,14 @@ take upstream's `flags.rs` wholesale — nothing else is required, because the n
 editor itself was never forked. Items 2 and 3 are worth upstreaming as a PR; until they
 land, they are the only part of this that needs conflict resolution, and
 `notebook_ui.rs` is actively developed upstream, so expect to redo hunk 3 occasionally.
+
+**Cell undo and redo (permanent, not part of the bridge above).** Moving, inserting
+and deleting cells can be undone (`notebook_ui/cell_history.rs`). Each cell operation
+calls `begin_cells_change` on its first line, and the notebook takes undo and redo from
+the cell editors with capture-phase listeners in `render`
+(`suzuri_capture_listeners_run_before_the_focused_child` pins that ordering). A new
+upstream operation that adds, removes or reorders cells needs the same one-line call,
+or it cannot be undone.
 
 **Markdown cells render through live preview (permanent, not part of the bridge above).**
 Upstream draws a rendered markdown cell with the `markdown` crate, which has no math,
