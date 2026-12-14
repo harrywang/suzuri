@@ -45,6 +45,7 @@ The fork's own changes are small and additive:
 | Document menu (formatting, citations, export; see "Document menu") and File → Export; new Suzuri items go in the fork-owned file, not `app_menus.rs` | `crates/zed/src/zed/app_menus/document_menu.rs`, `crates/zed/src/zed/app_menus.rs` (three tagged hunks) |
 | Jupyter notebooks enabled by default (temporary; see below) | `crates/feature_flags/src/flags.rs`, `crates/repl/src/notebook/notebook_ui.rs`, `crates/repl/src/repl_editor.rs` |
 | Notebook markdown cells rendered by live preview, so they show math and the rest of what a note shows (see "Jupyter notebooks") | `crates/repl/src/notebook/cell.rs`, `crates/repl/Cargo.toml`, `crates/markdown_live_preview/src/markdown_live_preview.rs` (`reveal_source_only_while_focused`) |
+| Notebook cell list scrollbar, following the editor's `scrollbar.show` (see "Jupyter notebooks") | `crates/repl/src/notebook/notebook_ui.rs` (`cell_list`, and `measure_all` in `new`) |
 | In-app updates from GitHub releases (see "Cutting a release") | `crates/suzuri_update/`, `crates/auto_update/src/auto_update.rs` (`init`, `get_release_asset`, `release_notes_url`, the macOS and Linux installers), `crates/auto_update_ui/src/auto_update_ui.rs` (app name), `crates/release_channel/src/lib.rs` (`poll_for_updates`) |
 | Files changed on disk while open: autosave looks at the file before writing, a notification offers Reload from Disk or Overwrite when there are unsaved edits, and notebooks follow their file (upstream's never noticed a change, and were dirty from the moment they opened, so closing one overwrote it) | `crates/suzuri_disk_changes/`, `crates/editor/src/items.rs` (`save`), `crates/repl/src/notebook/notebook_ui/disk_sync.rs`, `crates/repl/src/notebook/notebook_ui.rs` (tagged hunks), `crates/repl/src/notebook/cell.rs` (`CodeCell::new`), `crates/repl/Cargo.toml` |
 | Crash recovery: panic logging and quarantining the file blamed for a launch crash (see "Crash recovery") | `crates/suzuri_recovery/`, `crates/zed/src/main.rs` (panic hook, init), `crates/editor/src/items.rs` (skip on restore), `crates/markdown_live_preview/src/markdown_live_preview.rs` (`register_editor`) |
@@ -361,6 +362,14 @@ An unfocused cell also joins each paragraph's soft line breaks for display (a
 concealment drawn as a space, `MarkerSet::soft_breaks`), so a hard-wrapped notebook
 reflows as it does in Jupyter; the source is never rewritten, and the lines return while
 the cell is being edited. Notes do not do this.
+
+**Notebook UX is built in the fork (permanent).** Upstream's notebook editor moves
+slowly, so Suzuri fills its gaps itself instead of waiting on Zed (#236): the logic
+goes in fork-owned modules beside `notebook_ui.rs` (as `notebook_ui/disk_sync.rs`
+does), with thin `SUZURI:` hunks in `notebook_ui.rs`. The cell list's scrollbar is
+one such hunk. [zed#65469](https://github.com/zed-industries/zed/pull/65469) proposes
+the same scrollbar upstream; if a merge brings it in, take upstream's version and
+drop ours.
 
 ## Document menu
 

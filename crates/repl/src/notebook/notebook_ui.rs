@@ -215,7 +215,10 @@ impl NotebookEditor {
         let cell_count = cell_order.len();
 
         let this = cx.entity();
-        let cell_list = ListState::new(cell_count, gpui::ListAlignment::Top, px(1000.));
+        // SUZURI: measure every cell up front so the scrollbar's thumb matches the whole
+        // notebook rather than the cells laid out so far.
+        let cell_list =
+            ListState::new(cell_count, gpui::ListAlignment::Top, px(1000.)).measure_all();
 
         let mut editor = Self {
             project,
@@ -1564,16 +1567,30 @@ impl NotebookEditor {
             )
     }
 
-    fn cell_list(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn cell_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
-        list(self.cell_list.clone(), move |index, window, cx| {
-            view.update(cx, |this, cx| {
-                let cell_id = &this.cell_order[index];
-                let cell = this.cell_map.get(cell_id).unwrap();
-                this.render_cell(index, cell, window, cx).into_any_element()
-            })
-        })
-        .size_full()
+        // SUZURI: begin. A vertical scrollbar that follows the editor's `scrollbar.show` setting.
+        use ui::WithScrollbar as _;
+        div()
+            .size_full()
+            .child(
+                list(self.cell_list.clone(), move |index, window, cx| {
+                    view.update(cx, |this, cx| {
+                        let cell_id = &this.cell_order[index];
+                        let cell = this.cell_map.get(cell_id).unwrap();
+                        this.render_cell(index, cell, window, cx).into_any_element()
+                    })
+                })
+                .size_full(),
+            )
+            .custom_scrollbars(
+                ui::Scrollbars::for_settings::<editor::EditorSettingsScrollbarProxy>()
+                    .show_along(ui::ScrollAxes::Vertical)
+                    .tracked_scroll_handle(&self.cell_list),
+                window,
+                cx,
+            )
+        // SUZURI: end
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
