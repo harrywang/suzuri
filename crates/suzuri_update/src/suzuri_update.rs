@@ -458,7 +458,10 @@ mod tests {
     /// github.com as the web lookup sees it: `/releases/latest` redirects to
     /// `latest_tag`, a download URL redirects when its file is in `published`,
     /// and the REST API is rate limited, as it was for the reporter of #240.
-    fn fake_github_web(latest_tag: &'static str, published: &'static [&'static str]) -> Arc<dyn HttpClient> {
+    fn fake_github_web(
+        latest_tag: &'static str,
+        published: &'static [&'static str],
+    ) -> Arc<dyn HttpClient> {
         FakeHttpClient::create(move |request| async move {
             let url = request.uri().to_string();
             let response = if url.starts_with("https://api.github.com/") {
