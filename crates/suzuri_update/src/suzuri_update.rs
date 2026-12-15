@@ -13,9 +13,9 @@
 //! The same constant also names the release a running build fetches its
 //! remote server from; see [`remote_server_download_url`].
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use github_releases::{GithubRelease, GithubReleaseAsset, latest_github_release};
-use http_client::HttpClient;
+use http_client::{AsyncBody, HttpClient, HttpRequestExt as _, Method, RedirectPolicy, http};
 use semver::Version;
 use std::sync::Arc;
 
@@ -51,7 +51,96 @@ pub struct AppRelease {
 /// Fails, rather than returning a release page, when the release has no asset
 /// for the host: the caller installs what it is handed, and cannot install a
 /// web page.
+///
+/// The release is found through github.com's own `/releases/latest` redirect
+/// rather than the REST API. Unauthenticated API requests share a limit of 60
+/// an hour per IP address, which a university or office network exhausts
+/// between its users, and then every update check failed with HTTP 403
+/// (#240). The API is still asked when the web lookup fails, in case GitHub
+/// ever changes how that redirect behaves.
 pub async fn latest_app_release(
+    http_client: Arc<dyn HttpClient>,
+    os: &str,
+    arch: &str,
+) -> Result<AppRelease> {
+    let web_error = match latest_app_release_from_web(&*http_client, os, arch).await {
+        Ok(release) => return Ok(release),
+        Err(error) => error,
+    };
+    log::warn!("looking up the latest Suzuri release on github.com failed: {web_error:#}");
+
+    latest_app_release_from_api(http_client, os, arch)
+        .await
+        .with_context(|| format!("the release page lookup also failed: {web_error:#}"))
+}
+
+/// Reads the newest release's tag from where `/releases/latest` redirects,
+/// then checks that the build for this host was published under it. Neither
+/// request goes through `api.github.com`, so neither counts against its limit.
+async fn latest_app_release_from_web(
+    http_client: &dyn HttpClient,
+    os: &str,
+    arch: &str,
+) -> Result<AppRelease> {
+    let latest_url = format!("https://github.com/{RELEASE_REPOSITORY}/releases/latest");
+    let response = http_client
+        .get(&latest_url, AsyncBody::empty(), false)
+        .await
+        .with_context(|| format!("could not reach {latest_url}"))?;
+    let location = response
+        .headers()
+        .get(http::header::LOCATION)
+        .and_then(|location| location.to_str().ok())
+        .with_context(|| {
+            format!(
+                "{latest_url} answered {} without redirecting to a release",
+                response.status()
+            )
+        })?;
+    let tag_name = tag_from_release_location(location)
+        .with_context(|| format!("{latest_url} redirected to {location}, not to a release"))?;
+    let version = parse_release_version(tag_name).with_context(|| {
+        format!(
+            "the newest release of {RELEASE_REPOSITORY} is tagged {tag_name:?}, \
+             which is not a {RELEASE_TAG_PREFIX}<version> tag"
+        )
+    })?;
+
+    let no_build = || {
+        format!(
+            "Suzuri {version} has no build for {os} on {arch}; see {}",
+            release_page_url(&version)
+        )
+    };
+    let asset_name = asset_name_for_host(os, arch).with_context(&no_build)?;
+    let download_url = format!(
+        "https://github.com/{RELEASE_REPOSITORY}/releases/download/{tag_name}/{asset_name}"
+    );
+
+    // The release is published before its assets finish uploading, so the tag
+    // alone does not mean the build is there yet. GitHub answers a download
+    // URL with a redirect to the file when it exists, and 404 when it does not.
+    let request = http::Request::builder()
+        .method(Method::HEAD)
+        .uri(&download_url)
+        .follow_redirects(RedirectPolicy::NoFollow)
+        .body(AsyncBody::empty())?;
+    let response = http_client
+        .send(request)
+        .await
+        .with_context(|| format!("could not reach {download_url}"))?;
+    let status = response.status();
+    if !(status.is_success() || status.is_redirection()) {
+        return Err(anyhow!("{download_url} answered {status}").context(no_build()));
+    }
+
+    Ok(AppRelease {
+        version,
+        download_url,
+    })
+}
+
+async fn latest_app_release_from_api(
     http_client: Arc<dyn HttpClient>,
     os: &str,
     arch: &str,
@@ -81,6 +170,27 @@ pub async fn latest_app_release(
         version,
         download_url,
     })
+}
+
+/// Takes `suzuri-v1.18.0` out of `https://github.com/{repo}/releases/tag/suzuri-v1.18.0`.
+/// A repository with no release redirects to `/releases` instead.
+fn tag_from_release_location(location: &str) -> Option<&str> {
+    let (_, tag_name) = location.split_once("/releases/tag/")?;
+    let tag_name = tag_name.split(['?', '#']).next()?.trim_end_matches('/');
+    (!tag_name.is_empty() && !tag_name.contains('/')).then_some(tag_name)
+}
+
+/// The file `.github/workflows/suzuri-release.yml` publishes for this host,
+/// which must also be what `auto_update` expects to install there: a `.dmg`,
+/// an installer `.exe`, or a `.tar.gz`. Windows has only an x86_64 installer,
+/// which Windows on ARM runs under emulation.
+fn asset_name_for_host(os: &str, arch: &str) -> Option<String> {
+    match (os, arch) {
+        ("macos", "aarch64" | "x86_64") => Some(format!("suzuri-{arch}.dmg")),
+        ("windows", _) => Some("suzuri-windows-x86_64.exe".to_string()),
+        ("linux", "aarch64" | "x86_64") => Some(format!("suzuri-linux-{arch}.tar.gz")),
+        _ => None,
+    }
 }
 
 /// Turns `suzuri-v1.18.0` into `1.18.0`.
@@ -130,7 +240,7 @@ fn download_url_for_host<'a>(release: &'a GithubRelease, os: &str, arch: &str) -
 mod tests {
     use super::*;
     use futures::executor::block_on;
-    use http_client::{AsyncBody, FakeHttpClient, Response};
+    use http_client::{FakeHttpClient, Response};
 
     /// Shaped like a real response from `/repos/{owner}/{repo}/releases`, so
     /// that a change to the fields `GithubRelease` requires — an upstream merge
@@ -343,6 +453,136 @@ mod tests {
             format!("{error:#}").contains("v0.180.0"),
             "the error should name the tag it could not read: {error:#}"
         );
+    }
+
+    /// github.com as the web lookup sees it: `/releases/latest` redirects to
+    /// `latest_tag`, a download URL redirects when its file is in `published`,
+    /// and the REST API is rate limited, as it was for the reporter of #240.
+    fn fake_github_web(
+        latest_tag: &'static str,
+        published: &'static [&'static str],
+    ) -> Arc<dyn HttpClient> {
+        FakeHttpClient::create(move |request| async move {
+            let url = request.uri().to_string();
+            let response = if url.starts_with("https://api.github.com/") {
+                Response::builder()
+                    .status(403)
+                    .body(AsyncBody::from("API rate limit exceeded"))?
+            } else if url == "https://github.com/harrywang/suzuri/releases/latest" {
+                Response::builder()
+                    .status(302)
+                    .header(
+                        "location",
+                        format!("https://github.com/harrywang/suzuri/releases/tag/{latest_tag}"),
+                    )
+                    .body(AsyncBody::empty())?
+            } else if request.method() == Method::HEAD
+                && published.iter().any(|asset| {
+                    url == format!(
+                        "https://github.com/harrywang/suzuri/releases/download/{latest_tag}/{asset}"
+                    )
+                })
+            {
+                Response::builder()
+                    .status(302)
+                    .header("location", "https://objects.github.test/asset")
+                    .body(AsyncBody::empty())?
+            } else {
+                Response::builder().status(404).body(AsyncBody::empty())?
+            };
+            Ok(response)
+        })
+    }
+
+    const ALL_ASSETS: &[&str] = &[
+        "suzuri-aarch64.dmg",
+        "suzuri-x86_64.dmg",
+        "suzuri-windows-x86_64.exe",
+        "suzuri-linux-x86_64.tar.gz",
+        "suzuri-linux-aarch64.tar.gz",
+    ];
+
+    #[test]
+    fn test_latest_app_release_does_not_need_the_rate_limited_api() {
+        for (os, arch, asset) in [
+            ("macos", "aarch64", "suzuri-aarch64.dmg"),
+            ("macos", "x86_64", "suzuri-x86_64.dmg"),
+            ("windows", "x86_64", "suzuri-windows-x86_64.exe"),
+            ("windows", "aarch64", "suzuri-windows-x86_64.exe"),
+            ("linux", "x86_64", "suzuri-linux-x86_64.tar.gz"),
+            ("linux", "aarch64", "suzuri-linux-aarch64.tar.gz"),
+        ] {
+            let release = block_on(latest_app_release(
+                fake_github_web("suzuri-v0.9.0", ALL_ASSETS),
+                os,
+                arch,
+            ))
+            .unwrap_or_else(|error| panic!("{os} {arch}: {error:#}"));
+
+            assert_eq!(
+                release,
+                AppRelease {
+                    version: version("0.9.0"),
+                    download_url: format!(
+                        "https://github.com/harrywang/suzuri/releases/download/suzuri-v0.9.0/{asset}"
+                    ),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn test_latest_app_release_waits_for_the_host_build_to_upload() {
+        let error = block_on(latest_app_release(
+            fake_github_web("suzuri-v0.9.0", &["suzuri-x86_64.dmg"]),
+            "macos",
+            "aarch64",
+        ))
+        .expect_err("a build that is not uploaded yet cannot be installed");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("suzuri-v0.9.0"), "{message}");
+        assert!(message.contains("aarch64"), "{message}");
+    }
+
+    #[test]
+    fn test_tag_from_release_location() {
+        assert_eq!(
+            tag_from_release_location(
+                "https://github.com/harrywang/suzuri/releases/tag/suzuri-v0.8.2"
+            ),
+            Some("suzuri-v0.8.2")
+        );
+        // A repository without a published release redirects to its list.
+        assert_eq!(
+            tag_from_release_location("https://github.com/harrywang/suzuri/releases"),
+            None
+        );
+        assert_eq!(
+            tag_from_release_location("https://github.com/harrywang/suzuri/releases/tag/"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_asset_names_match_the_release_workflow() {
+        // The release workflow refuses to publish unless every one of these is
+        // present; if it renames one, this list and that check change together.
+        let workflow = include_str!("../../../.github/workflows/suzuri-release.yml");
+        for (os, arch) in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("windows", "x86_64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+        ] {
+            let asset = asset_name_for_host(os, arch).expect("a supported host has a build");
+            assert!(
+                workflow.contains(&format!(" {asset}")),
+                "{asset} is not among the assets the release workflow checks for"
+            );
+        }
+        assert_eq!(asset_name_for_host("freebsd", "x86_64"), None);
     }
 
     #[test]
