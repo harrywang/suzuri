@@ -18796,6 +18796,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "suzuri_recent_files"
+version = "0.1.0"
+dependencies = [
+ "db",
+ "editor",
+ "fs",
+ "fuzzy_nucleo",
+ "gpui",
+ "menu",
+ "picker",
+ "serde_json",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "suzuri_recovery"
 version = "0.1.0"
 dependencies = [
@@ -24212,6 +24229,7 @@ dependencies = [
  "snippets_ui",
  "suzuri_disk_changes",
  "suzuri_migration",
+ "suzuri_recent_files",
  "suzuri_recovery",
  "suzuri_sync",
  "suzuri_update",

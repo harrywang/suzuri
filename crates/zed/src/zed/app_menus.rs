@@ -133,7 +133,11 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     },
                     workspace::Open::default(),
                 ),
-                MenuItem::action("Open Recent…", zed_actions::OpenRecent::default()),
+                // SUZURI: begin. Zed's "Open Recent…" lists projects only, so its
+                // name says so beside the list of files.
+                MenuItem::action("Open Recent Project…", zed_actions::OpenRecent::default()),
+                MenuItem::action("Open Recent File…", suzuri_recent_files::OpenRecentFile),
+                // SUZURI: end
                 MenuItem::action("Open Remote…", zed_actions::OpenRemote::default()),
                 MenuItem::separator(),
                 MenuItem::action("Add Folder to Project…", workspace::AddFolderToProject),
