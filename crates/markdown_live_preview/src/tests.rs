@@ -8789,3 +8789,240 @@ fn test_diagram_png_is_sharper_than_inline(cx: &mut TestAppContext) {
         "an unparseable diagram should report an error rather than write a file"
     );
 }
+
+const WIDE_CODE_FONT: &str = "Wide Code";
+
+/// The test text system, except that `WIDE_CODE_FONT` is twice as wide.
+struct WideCodeTextSystem(gpui::NoopTextSystem);
+
+impl gpui::PlatformTextSystem for WideCodeTextSystem {
+    fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+        self.0.add_fonts(fonts)
+    }
+
+    fn all_font_names(&self) -> Vec<String> {
+        self.0.all_font_names()
+    }
+
+    fn font_id(&self, descriptor: &Font) -> anyhow::Result<gpui::FontId> {
+        if descriptor.family == WIDE_CODE_FONT {
+            Ok(gpui::FontId(2))
+        } else {
+            self.0.font_id(descriptor)
+        }
+    }
+
+    fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+        self.0.font_metrics(font_id)
+    }
+
+    fn typographic_bounds(
+        &self,
+        font_id: gpui::FontId,
+        glyph_id: gpui::GlyphId,
+    ) -> anyhow::Result<gpui::Bounds<f32>> {
+        self.0.typographic_bounds(font_id, glyph_id)
+    }
+
+    fn advance(
+        &self,
+        font_id: gpui::FontId,
+        glyph_id: gpui::GlyphId,
+    ) -> anyhow::Result<gpui::Size<f32>> {
+        self.0.advance(font_id, glyph_id)
+    }
+
+    fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+        self.0.glyph_for_char(font_id, ch)
+    }
+
+    fn glyph_raster_bounds(
+        &self,
+        params: &gpui::RenderGlyphParams,
+    ) -> anyhow::Result<gpui::Bounds<gpui::DevicePixels>> {
+        self.0.glyph_raster_bounds(params)
+    }
+
+    fn rasterize_glyph(
+        &self,
+        params: &gpui::RenderGlyphParams,
+        raster_bounds: gpui::Bounds<gpui::DevicePixels>,
+    ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+        self.0.rasterize_glyph(params, raster_bounds)
+    }
+
+    fn layout_line(
+        &self,
+        text: &str,
+        font_size: gpui::Pixels,
+        runs: &[gpui::FontRun],
+    ) -> gpui::LineLayout {
+        let mut layout = self.0.layout_line(text, font_size, runs);
+        let mut wide = Vec::new();
+        let mut offset = 0;
+        for run in runs {
+            if run.font_id == gpui::FontId(2) {
+                wide.push(offset..offset + run.len);
+            }
+            offset += run.len;
+        }
+        let width = layout.width;
+        let mut added = gpui::px(0.);
+        for run in &mut layout.runs {
+            let glyphs = run.glyphs.iter().cloned().collect::<Vec<_>>();
+            let mut shaped = gpui::ShapedGlyphs::default();
+            for (index, glyph) in glyphs.iter().enumerate() {
+                let end = glyphs.get(index + 1).map_or(width, |next| next.position.x);
+                let mut moved = glyph.clone();
+                moved.position.x += added;
+                shaped.push(moved);
+                if wide.iter().any(|range| range.contains(&glyph.index)) {
+                    added += end - glyph.position.x;
+                }
+            }
+            run.glyphs = shaped;
+        }
+        layout.width += added;
+        layout
+    }
+
+    fn recommended_rendering_mode(
+        &self,
+        font_id: gpui::FontId,
+        font_size: gpui::Pixels,
+    ) -> gpui::TextRenderingMode {
+        self.0.recommended_rendering_mode(font_id, font_size)
+    }
+}
+
+/// The text of each display row, with the width the editor draws it at.
+fn display_rows(cx: &mut EditorTestContext) -> Vec<(String, f32)> {
+    cx.update_editor(|editor, window, cx| {
+        let details = editor.text_layout_details(window, cx);
+        let snapshot = editor.display_snapshot(cx);
+        snapshot
+            .text()
+            .split('\n')
+            .enumerate()
+            .map(|(row, text)| {
+                let row = editor::display_map::DisplayRow(row as u32);
+                let width = snapshot.layout_row(row, &details).width;
+                (text.to_string(), f32::from(width))
+            })
+            .collect()
+    })
+}
+
+fn set_code_font(cx: &mut EditorTestContext, family: Option<&'static str>) {
+    cx.cx.update(|_window, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content
+                    .markdown_preview
+                    .get_or_insert_default()
+                    .code_font_family =
+                    family.map(|family| settings::FontFamilyName(family.into()));
+            });
+        });
+    });
+    cx.executor().run_until_parked();
+}
+
+#[test]
+fn test_inline_code_is_drawn_and_wrapped_in_the_code_font() {
+    let cx = TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        Arc::new(WideCodeTextSystem(gpui::NoopTextSystem)),
+    );
+    let mut test_cx = cx.clone();
+    cx.foreground_executor().clone().block_test(async move {
+        let mut cx = markdown_test_context(&mut test_cx).await;
+        // Wide enough for the long line in the note font, but not in the code font.
+        let columns = 36;
+        cx.cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    let defaults = &mut content.project.all_languages.defaults;
+                    defaults.soft_wrap = Some(language::language_settings::SoftWrap::Bounded);
+                    defaults.preferred_line_length = Some(columns);
+                });
+            });
+        });
+
+        cx.set_state("ˇtop\n\nab `cd` ef\n\none `two three four five` six\n");
+        cx.executor().run_until_parked();
+        let plain = display_rows(&mut cx);
+        let row = |rows: &[(String, f32)], text: &str| {
+            rows.iter()
+                .find(|(row, _)| row.replace('\u{200b}', "").contains(text))
+                .map(|(_, width)| *width)
+        };
+        let plain_width = row(&plain, "ab cd ef").expect("the line is one row");
+        assert!(row(&plain, "one two three four five six").is_some());
+
+        set_code_font(&mut cx, Some(WIDE_CODE_FONT));
+        let code = display_rows(&mut cx);
+        let character = cx.update_editor(|editor, window, cx| {
+            let font_id = window
+                .text_system()
+                .resolve_font(&editor.style(cx).text.font());
+            let font_size = theme_settings::ThemeSettings::get_global(cx).buffer_font_size(cx);
+            f32::from(window.text_system().layout_width(font_id, font_size, 'm'))
+        });
+        let code_width = row(&code, "ab cd ef").expect("the line is one row");
+        assert!(
+            (code_width - plain_width - 2. * character).abs() < 0.01,
+            "only `cd` is drawn wide: {plain_width} then {code_width}"
+        );
+        assert!(
+            code.len() > plain.len(),
+            "the wide code no longer fits on one row: {code:?}"
+        );
+        for (text, width) in &code {
+            let drawn = text.trim_end().chars().count();
+            let trailing = (text.chars().count() - drawn) as f32 * 2. * character;
+            assert!(
+                width - trailing <= columns as f32 * character + 0.01,
+                "{text:?} is {width} wide"
+            );
+        }
+
+        // New text before the code must not leave the rows wrapped for the
+        // places the code used to be.
+        cx.update_editor(|editor, window, cx| {
+            editor.insert("new line\n", window, cx);
+        });
+        cx.executor().run_until_parked();
+        let rows = display_rows(&mut cx);
+        assert_eq!(rows.len(), code.len() + 1, "{code:?} then {rows:?}");
+
+        set_code_font(&mut cx, None);
+        assert_eq!(display_rows(&mut cx).len(), plain.len() + 1);
+
+        // Showing source drops the code font along with the note font.
+        set_code_font(&mut cx, Some(WIDE_CODE_FONT));
+        cx.update_editor(|editor, _window, cx| {
+            if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                addon.enabled_override = Some(false);
+            }
+            recompute(editor, cx);
+        });
+        cx.executor().run_until_parked();
+        cx.update_editor(|editor, _window, cx| {
+            assert!(
+                editor
+                    .text_highlights(HighlightKey::MarkdownLivePreview(CODE), cx)
+                    .is_none()
+            );
+        });
+
+        cx.cx.update(|window, cx| {
+            let style = block_markdown_style(window, cx);
+            let wide = Some(SharedString::from(WIDE_CODE_FONT));
+            assert_eq!(style.inline_code.font_family, wide);
+            assert_eq!(style.code_block.text.font_family, wide);
+        });
+    });
+    cx.quit();
+}

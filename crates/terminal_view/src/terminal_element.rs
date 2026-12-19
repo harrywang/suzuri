@@ -1246,6 +1246,8 @@ impl Element for TerminalElement {
                     }),
                     strikethrough: None,
                     fade_out: None,
+                    // SUZURI: See `HighlightStyle::font_family`.
+                    font_family: None,
                 };
 
                 let mut text_style = TextStyle {

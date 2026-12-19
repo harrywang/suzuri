@@ -509,6 +509,10 @@ impl TextStyle {
     /// Create a new text style with the given highlighting applied.
     pub fn highlight(mut self, style: impl Into<HighlightStyle>) -> Self {
         let style = style.into();
+        // SUZURI: See `HighlightStyle::font_family`.
+        if let Some(family) = style.font_family {
+            self.font_family = SharedString::new_static(family);
+        }
         if let Some(weight) = style.font_weight {
             self.font_weight = weight;
         }
@@ -598,6 +602,10 @@ pub struct HighlightStyle {
 
     /// Similar to the CSS `opacity` property, this will cause the text to be less vibrant.
     pub fade_out: Option<f32>,
+
+    // SUZURI: Live preview draws inline code in its own font within a line of prose.
+    /// The font family, replacing that of the surrounding text
+    pub font_family: Option<&'static str>,
 }
 
 impl Eq for HighlightStyle {}
@@ -613,6 +621,8 @@ impl Hash for HighlightStyle {
         state.write_u32(u32::from_be_bytes(
             self.fade_out.map(|f| f.to_be_bytes()).unwrap_or_default(),
         ));
+        // SUZURI: See `HighlightStyle::font_family`.
+        self.font_family.hash(state);
     }
 }
 
@@ -906,6 +916,8 @@ impl From<&TextStyle> for HighlightStyle {
             underline: other.underline,
             strikethrough: other.strikethrough,
             fade_out: None,
+            // SUZURI: See `HighlightStyle::font_family`.
+            font_family: None,
         }
     }
 }
@@ -946,6 +958,8 @@ impl HighlightStyle {
                         .unwrap_or(source_fade)
                 })
                 .or(self.fade_out),
+            // SUZURI: See `HighlightStyle::font_family`.
+            font_family: other.font_family.or(self.font_family),
         }
     }
 }
@@ -1352,6 +1366,7 @@ mod tests {
                 color: Some(blue()),
             }),
             fade_out: Some(0.),
+            font_family: None,
             font_style: Some(FontStyle::Italic),
             font_weight: Some(FontWeight(300.)),
             background_color: Some(yellow()),
@@ -1384,6 +1399,7 @@ mod tests {
                 color: Some(crate::red()),
             }),
             fade_out: Some(0.),
+            font_family: None,
             font_style: Some(FontStyle::Oblique),
             font_weight: Some(FontWeight(800.)),
             background_color: Some(green()),
@@ -1402,6 +1418,7 @@ mod tests {
             }),
             // TODO this does not seem right
             fade_out: Some(0.),
+            font_family: None,
             font_style: Some(FontStyle::Oblique),
             font_weight: Some(FontWeight(800.)),
             background_color: Some(green()),

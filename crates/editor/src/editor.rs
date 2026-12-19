@@ -10017,6 +10017,8 @@ impl Editor {
     ) {
         self.display_map.update(cx, |map, cx| {
             map.highlight_text(key, ranges, style, merge, cx);
+            // SUZURI: A highlight can change the font, and with it the wrapping.
+            map.refresh_wrap_font_highlight(key, cx);
         });
         cx.notify();
     }
@@ -10029,7 +10031,9 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.display_map.update(cx, |map, cx| {
-            map.highlight_text(key, ranges, style, false, cx)
+            map.highlight_text(key, ranges, style, false, cx);
+            // SUZURI: A highlight can change the font, and with it the wrapping.
+            map.refresh_wrap_font_highlight(key, cx);
         });
         cx.notify();
     }
@@ -10119,6 +10123,7 @@ impl Editor {
             let cleared = map.clear_highlights(key);
             if cleared {
                 map.refresh_wrap_line_font_scales(cx);
+                map.refresh_wrap_font_highlight(key, cx);
             }
             cleared
         });

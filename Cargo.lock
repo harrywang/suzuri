@@ -11117,6 +11117,7 @@ dependencies = [
  "math_render",
  "mermaid_render",
  "multi_buffer",
+ "parking_lot",
  "paths",
  "pdf_viewer",
  "pretty_assertions",
