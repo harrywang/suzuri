@@ -211,6 +211,7 @@ snippet_provider.workspace = true
 snippets_ui.workspace = true
 suzuri_disk_changes.workspace = true
 suzuri_migration.workspace = true
+suzuri_recent_files.workspace = true
 suzuri_recovery.workspace = true
 suzuri_sync.workspace = true
 suzuri_update.workspace = true
