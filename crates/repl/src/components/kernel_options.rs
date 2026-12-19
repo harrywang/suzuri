@@ -560,6 +560,7 @@ mod tests {
         KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
             name: name.to_string(),
             path: PathBuf::from(format!("/{name}/bin/python")),
+            venv_path: None,
             kernelspec: JupyterKernelspec {
                 argv: Vec::new(),
                 display_name: name.to_string(),

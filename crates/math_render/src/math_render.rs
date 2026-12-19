@@ -264,16 +264,21 @@ mod tests {
         )
         .expect("formula should render");
 
-        let tree = usvg::Tree::from_str(&rendered.svg, &usvg::Options::default())
-            .expect("usvg should parse the SVG without a font database");
+        let tree = usvg::Tree::from_str(
+            &rendered.svg,
+            &usvg::Options::default(),
+            &usvg::Resolvers::default(),
+        )
+        .expect("usvg should parse the SVG without a font database");
         assert!(tree.size().width() > 0.0 && tree.size().height() > 0.0);
     }
 
     /// Rasterizes at `scale` and returns mean coverage per pixel — the "ink"
     /// measure that distinguishes heavier strokes from a bigger formula.
     fn ink_density(svg: &str, scale: f32) -> f32 {
-        let tree = usvg::Tree::from_str(svg, &usvg::Options::default())
-            .expect("usvg should parse the SVG");
+        let tree =
+            usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default())
+                .expect("usvg should parse the SVG");
         let size = tree.size();
         let (width, height) = (
             (size.width() * scale).ceil() as u32,
@@ -334,8 +339,12 @@ mod tests {
         ] {
             let rendered = render_to_svg(source, MathStyle::Display, &MathTheme::default())
                 .expect("formula should render");
-            let tree = usvg::Tree::from_str(&rendered.svg, &usvg::Options::default())
-                .expect("usvg should parse the SVG");
+            let tree = usvg::Tree::from_str(
+                &rendered.svg,
+                &usvg::Options::default(),
+                &usvg::Resolvers::default(),
+            )
+            .expect("usvg should parse the SVG");
             let svg_aspect = tree.size().width() / tree.size().height();
             let metric_aspect = rendered.width_em / (rendered.height_em + rendered.depth_em);
             assert!(

@@ -1567,10 +1567,10 @@ pub struct HighlightedChunk<'a> {
 
 // SUZURI: The style a `HighlightedChunk` is shaped in. See `HighlightKey::Font`.
 pub(crate) fn chunk_text_style<'a>(
-    base: &'a TextStyle,
+    base: &'a gpui::TextStyle,
     style: Option<HighlightStyle>,
     font_family: Option<&'static str>,
-) -> Cow<'a, TextStyle> {
+) -> Cow<'a, gpui::TextStyle> {
     let mut text_style = match style {
         Some(style) => Cow::Owned(base.clone().highlight(style)),
         None => Cow::Borrowed(base),

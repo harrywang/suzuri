@@ -562,6 +562,8 @@ fi
                 name: "Test Python".to_string(),
                 path: python_path.clone(),
                 has_ipykernel: true,
+                can_install_ipykernel: true,
+                in_worktree: false,
                 environment_kind: None,
                 kernelspec: JupyterKernelspec {
                     argv: vec![

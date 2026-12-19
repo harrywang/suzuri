@@ -2748,7 +2748,18 @@ pub fn paste_clipboard_image(editor: &Editor, cx: &mut App) -> bool {
     }
 
     let stem = pasted_image_stem();
-    let extension = image.format.extension();
+    let extension = match image.format.mime_type() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        "image/tiff" => "tiff",
+        "image/ico" => "ico",
+        "image/x-portable-anymap" => "pnm",
+        _ => "bin",
+    };
     let mut candidate = attachments_directory.join(format!("{stem}.{extension}"));
     let mut suffix = 1;
     while candidate.exists() {
