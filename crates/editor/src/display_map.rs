@@ -1239,6 +1239,43 @@ impl DisplayMap {
         self.refresh_wrap_line_font_scales(cx);
     }
 
+    // SUZURI: Text in another font family must wrap at the width it is painted
+    // with. Call after the highlight under `key` is set or cleared.
+    pub fn refresh_wrap_font_highlight(&mut self, key: HighlightKey, cx: &mut Context<Self>) {
+        let entry = self
+            .text_highlights
+            .get(&key)
+            .filter(|entry| entry.0.font_family.is_some())
+            .cloned();
+        let current = self.wrap_map.read(cx).font_highlights();
+        match (&entry, current.get(&key)) {
+            (None, None) => return,
+            (Some(entry), Some(current)) => {
+                // Live preview hands over new anchors on every edit, and a
+                // rewrap covers the whole buffer, so compare what they resolve to.
+                let snapshot = self.buffer.read(cx).snapshot(cx);
+                if current.0.font_family == entry.0.font_family
+                    && current.1.len() == entry.1.len()
+                    && current.1.iter().zip(&entry.1).all(|(left, right)| {
+                        left == right || left.to_offset(&snapshot) == right.to_offset(&snapshot)
+                    })
+                {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        let mut highlights = current.as_ref().clone();
+        match entry {
+            Some(entry) => highlights.insert(key, entry),
+            None => highlights.remove(&key),
+        };
+        let _ = self.sync_through_wrap(cx);
+        self.wrap_map.update(cx, |map, cx| {
+            map.set_font_highlights(Arc::new(highlights), cx)
+        });
+    }
+
     pub fn refresh_wrap_line_font_scales(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.buffer.read(cx).snapshot(cx);
         let tab_snapshot = self.wrap_map.read(cx).tab_snapshot().clone();

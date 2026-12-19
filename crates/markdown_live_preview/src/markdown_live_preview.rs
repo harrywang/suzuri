@@ -16,7 +16,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use collections::{HashMap, HashSet};
@@ -251,6 +251,27 @@ fn note_font(cx: &App) -> Font {
         font.family = family.clone();
     }
     font
+}
+
+/// The family inline code is drawn in, when it differs from the note's own:
+/// `markdown_preview.code_font_family`, or the buffer font when that is unset.
+fn inline_code_font_family(cx: &App) -> Option<&'static str> {
+    // A highlight style is `Copy`, so it names its font with a static string.
+    // Only the families someone picks in settings are ever kept.
+    static FAMILIES: LazyLock<parking_lot::Mutex<HashSet<&'static str>>> =
+        LazyLock::new(Default::default);
+
+    let family = theme_settings::ThemeSettings::get_global(cx).markdown_preview_code_font_family();
+    if *family == note_font(cx).family {
+        return None;
+    }
+    let mut families = FAMILIES.lock();
+    if let Some(family) = families.get(family.as_ref()) {
+        return Some(*family);
+    }
+    let family: &'static str = Box::leak(family.to_string().into_boxed_str());
+    families.insert(family);
+    Some(family)
 }
 
 /// Puts the editor in the note font while live preview renders it, and back
@@ -1691,6 +1712,7 @@ fn apply_emphasis_highlights(
             HighlightStyle {
                 color: Some(text_color),
                 background_color: Some(code_background),
+                font_family: inline_code_font_family(cx),
                 ..Default::default()
             },
         ),
@@ -8695,6 +8717,9 @@ fn block_markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
     style.container_style.text = typography;
     style.paragraph_line_height = gpui::relative(settings.buffer_line_height.value());
     style.heading.text.font_family = Some(font_family.clone());
+    let code_font_family = settings.markdown_preview_code_font_family().clone();
+    style.inline_code.font_family = Some(code_font_family.clone());
+    style.code_block.text.font_family = Some(code_font_family);
 
     let heading = |level| {
         let metrics = heading_metrics(Some(level), cx);
