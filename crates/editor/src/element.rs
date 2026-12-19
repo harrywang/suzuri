@@ -9,18 +9,18 @@ pub(crate) use header::{header_jump_data, render_buffer_header};
 use crate::{
     BUFFER_HEADER_PADDING, BlockId, ChunkRendererContext, ChunkReplacement, CodeActionSource,
     ConflictsOurs, ConflictsOursMarker, ConflictsOuter, ConflictsTheirs, ConflictsTheirsMarker,
-    ContextMenuPlacement, CursorShape, CustomBlockId, DisplayDiffHunk, DisplayPoint, DisplayRow,
-    EditDisplayMode, EditPrediction, Editor, EditorMode, EditorSettings, EditorSnapshot,
-    EditorStyle, FILE_HEADER_HEIGHT, FocusedBlock, GutterDimensions, HalfPageDown, HalfPageUp,
-    HandleInput, HoveredCursor, InlayHintRefreshReason, LineDown, LineHighlight, LineUp,
-    MAX_LINE_LEN, MINIMAP_FONT_SIZE, PageDown, PageUp, Point, RowExt, RowRangeExt, Selection,
-    SelectionDragState, SizingBehavior, SoftWrap, ToPoint,
+    CursorShape, CustomBlockId, DisplayDiffHunk, DisplayPoint, DisplayRow, EditDisplayMode,
+    EditPrediction, Editor, EditorMode, EditorSettings, EditorSnapshot, EditorStyle,
+    FILE_HEADER_HEIGHT, FocusedBlock, GutterDimensions, HalfPageDown, HalfPageUp, HandleInput,
+    HoveredCursor, InlayHintRefreshReason, LineDown, LineHighlight, LineUp, MAX_LINE_LEN,
+    MINIMAP_FONT_SIZE, PageDown, PageUp, Point, RowExt, RowRangeExt, Selection, SelectionDragState,
+    SizingBehavior, SoftWrap, ToPoint,
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
     cursor_animation::{CursorViewport, LogicalCursorPosition, animated_corners_overlap_target},
     display_map::{
         Block, BlockContext, BlockStyle, ChunkRendererId, DisplaySnapshot, EditorMargins,
-        HighlightKey, HighlightedChunk, ToDisplayPoint,
+        HighlightKey, HighlightedChunk, ToDisplayPoint, chunk_text_style,
     },
     editor_settings::{
         CurrentLineHighlight, DocumentColorsRenderMode, GitGutterWidth, Minimap, MinimapThumb,
@@ -4068,10 +4068,8 @@ impl EditorElement {
         let mut min_menu_height = Pixels::ZERO;
         let mut max_menu_height = Pixels::ZERO;
         let mut height_above_menu = Pixels::ZERO;
-        let height_below_menu = Pixels::ZERO;
         let mut edit_prediction_popover_visible = false;
         let mut context_menu_visible = false;
-        let context_menu_placement;
 
         {
             let editor = self.editor.read(cx);
@@ -4085,21 +4083,12 @@ impl EditorElement {
             if editor.context_menu_visible()
                 && let Some(crate::ContextMenuOrigin::Cursor) = editor.context_menu_origin()
             {
-                let (min_height_in_lines, max_height_in_lines) = editor
-                    .context_menu_options
-                    .as_ref()
-                    .map_or((3, 12), |options| {
-                        (options.min_entries_visible, options.max_entries_visible)
-                    });
-
-                min_menu_height += line_height * min_height_in_lines as f32 + POPOVER_Y_PADDING;
-                max_menu_height += line_height * max_height_in_lines as f32 + POPOVER_Y_PADDING;
+                min_menu_height += line_height * *editor.context_menu_entry_range.start() as f32
+                    + POPOVER_Y_PADDING;
+                max_menu_height +=
+                    line_height * *editor.context_menu_entry_range.end() as f32 + POPOVER_Y_PADDING;
                 context_menu_visible = true;
             }
-            context_menu_placement = editor
-                .context_menu_options
-                .as_ref()
-                .and_then(|options| options.placement.clone());
         }
 
         let visible = edit_prediction_popover_visible || context_menu_visible;
@@ -4137,14 +4126,13 @@ impl EditorElement {
                 ..Default::default()
             });
 
-        let min_height = height_above_menu + min_menu_height + height_below_menu;
-        let max_height = height_above_menu + max_menu_height + height_below_menu;
+        let min_height = height_above_menu + min_menu_height;
+        let max_height = height_above_menu + max_menu_height;
         let (laid_out_popovers, y_flipped) = self.layout_popovers_above_or_below_line(
             target_position,
             line_height,
             min_height,
             max_height,
-            context_menu_placement,
             text_hitbox,
             viewport_bounds,
             window,
@@ -4153,7 +4141,7 @@ impl EditorElement {
                 // First layout the menu to get its size - others can be at least this wide.
                 let context_menu = if context_menu_visible {
                     let menu_height = if y_flipped {
-                        height - height_below_menu
+                        height
                     } else {
                         height - height_above_menu
                     };
@@ -4308,15 +4296,10 @@ impl EditorElement {
                 ),
             };
 
-        let (min_height_in_lines, max_height_in_lines) = editor
-            .context_menu_options
-            .as_ref()
-            .map_or((3, 12), |options| {
-                (options.min_entries_visible, options.max_entries_visible)
-            });
-
-        let min_height = line_height * min_height_in_lines as f32 + POPOVER_Y_PADDING;
-        let max_height = line_height * max_height_in_lines as f32 + POPOVER_Y_PADDING;
+        let min_height =
+            line_height * *editor.context_menu_entry_range.start() as f32 + POPOVER_Y_PADDING;
+        let max_height =
+            line_height * *editor.context_menu_entry_range.end() as f32 + POPOVER_Y_PADDING;
         let viewport_bounds =
             Bounds::new(Default::default(), window.viewport_size()).extend(Edges {
                 right: -right_margin - MENU_GAP,
@@ -4327,10 +4310,6 @@ impl EditorElement {
             line_height,
             min_height,
             max_height,
-            editor
-                .context_menu_options
-                .as_ref()
-                .and_then(|options| options.placement.clone()),
             text_hitbox,
             viewport_bounds,
             window,
@@ -4351,7 +4330,6 @@ impl EditorElement {
         line_height: Pixels,
         min_height: Pixels,
         max_height: Pixels,
-        placement: Option<ContextMenuPlacement>,
         text_hitbox: &Hitbox,
         viewport_bounds: Bounds<Pixels>,
         window: &mut Window,
@@ -4376,11 +4354,7 @@ impl EditorElement {
             let available_above = bottom_y_when_flipped - text_hitbox.top();
             let available_below = text_hitbox.bottom() - target_position.y;
             let y_overflows_below = max_height > available_below;
-            let mut y_flipped = match placement {
-                Some(ContextMenuPlacement::Above) => true,
-                Some(ContextMenuPlacement::Below) => false,
-                None => y_overflows_below && available_above > available_below,
-            };
+            let mut y_flipped = y_overflows_below && available_above > available_below;
             let mut height = cmp::min(
                 max_height,
                 if y_flipped {
@@ -4394,27 +4368,12 @@ impl EditorElement {
             if height < min_height {
                 let available_above = bottom_y_when_flipped;
                 let available_below = viewport_bounds.bottom() - target_position.y;
-                let (y_flipped_override, height_override) = match placement {
-                    Some(ContextMenuPlacement::Above) => {
-                        (true, cmp::min(available_above, min_height))
-                    }
-                    Some(ContextMenuPlacement::Below) => {
-                        (false, cmp::min(available_below, min_height))
-                    }
-                    None => {
-                        if available_below > min_height {
-                            (false, min_height)
-                        } else if available_above > min_height {
-                            (true, min_height)
-                        } else if available_above > available_below {
-                            (true, available_above)
-                        } else {
-                            (false, available_below)
-                        }
-                    }
-                };
-                y_flipped = y_flipped_override;
-                height = height_override;
+                y_flipped = available_below <= min_height && available_above > available_below;
+                height = min_height.min(if y_flipped {
+                    available_above
+                } else {
+                    available_below
+                });
             }
 
             let max_width_for_stable_x = viewport_bounds.right() - target_position.x;
@@ -7816,6 +7775,7 @@ impl LineWithInvisibles {
         for highlighted_chunk in chunks.chain([HighlightedChunk {
             text: "\n",
             style: None,
+            font_family: None,
             diagnostic_underline_severity: None,
             is_tab: false,
             is_inlay: false,
@@ -7894,11 +7854,12 @@ impl LineWithInvisibles {
                         });
                     }
                     ChunkReplacement::Str(x) => {
-                        let text_style = if let Some(style) = highlighted_chunk.style {
-                            Cow::Owned(text_style.clone().highlight(style))
-                        } else {
-                            Cow::Borrowed(text_style)
-                        };
+                        // SUZURI: See `HighlightKey::Font`.
+                        let text_style = chunk_text_style(
+                            text_style,
+                            highlighted_chunk.style,
+                            highlighted_chunk.font_family,
+                        );
 
                         let run = TextRun {
                             len: x.len(),
@@ -7974,11 +7935,12 @@ impl LineWithInvisibles {
                     }
 
                     if !line_chunk.is_empty() && !line_exceeded_max_len {
-                        let text_style = if let Some(style) = highlighted_chunk.style {
-                            Cow::Owned(text_style.clone().highlight(style))
-                        } else {
-                            Cow::Borrowed(text_style)
-                        };
+                        // SUZURI: See `HighlightKey::Font`.
+                        let text_style = chunk_text_style(
+                            text_style,
+                            highlighted_chunk.style,
+                            highlighted_chunk.font_family,
+                        );
 
                         let current_line_len = len + line.len();
                         if current_line_len + line_chunk.len() > max_line_len {
@@ -8960,9 +8922,14 @@ impl Element for EditorElement {
                     let descent = window.text_system().descent(font_id, font_size).abs();
                     let point_diagnostic_underline_offset =
                         underline_y_offset(line_height, ascent, descent);
-                    let em_width = window.text_system().em_width(font_id, font_size).unwrap();
-                    let em_advance = window.text_system().em_advance(font_id, font_size).unwrap();
-                    let em_layout_width = window.text_system().em_layout_width(font_id, font_size);
+                    let text_system = window.text_system();
+                    let em_layout_width = text_system.em_layout_width(font_id, font_size);
+                    let em_advance = text_system
+                        .em_advance(font_id, font_size)
+                        .unwrap_or(em_layout_width);
+                    let em_width = text_system
+                        .em_width(font_id, font_size)
+                        .unwrap_or(em_advance);
                     let glyph_grid_cell = size(em_advance, line_height);
 
                     let gutter_dimensions =
@@ -11890,7 +11857,10 @@ fn compute_auto_height_layout(
     let font_id = window.text_system().resolve_font(&style.text.font());
     let font_size = style.text.font_size.to_pixels(window.rem_size());
     let line_height = style.text.line_height_in_pixels(window.rem_size());
-    let em_width = window.text_system().em_width(font_id, font_size).unwrap();
+    let text_system = window.text_system();
+    let em_width = text_system
+        .em_width(font_id, font_size)
+        .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
 
     let mut snapshot = editor.snapshot(window, cx);
     let gutter_dimensions = snapshot.gutter_dimensions(font_id, font_size, style, window, cx);
@@ -14257,6 +14227,7 @@ mod tests {
                 let chunks = std::iter::once(HighlightedChunk {
                     text: "\u{00a0}",
                     style: None,
+                    font_family: None,
                     diagnostic_underline_severity: None,
                     is_tab: false,
                     is_inlay: false,
@@ -14265,6 +14236,7 @@ mod tests {
                 .chain(std::iter::once(HighlightedChunk {
                     text: "abcdefghi",
                     style: None,
+                    font_family: None,
                     diagnostic_underline_severity: None,
                     is_tab: false,
                     is_inlay: false,
@@ -14274,6 +14246,7 @@ mod tests {
                     std::iter::repeat_with(|| HighlightedChunk {
                         text: "\u{00a0}",
                         style: None,
+                        font_family: None,
                         diagnostic_underline_severity: None,
                         is_tab: false,
                         is_inlay: false,

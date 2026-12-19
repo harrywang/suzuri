@@ -74,6 +74,58 @@ $env:RELEASE_CHANNEL = $channel
 $env:ZED_BUNDLE = "true"
 Pop-Location
 
+$appExeName = "Zed"
+$appSetupName = "Zed-$Architecture"
+switch ($channel) {
+    "stable" {
+        $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
+        $appIconName = "app-icon"
+        $appName = "Zed"
+        $appMutex = "Zed-Stable-Instance-Mutex"
+        $regValueName = "Zed"
+        $appUserId = "ZedIndustries.Zed"
+        $appShellNameShort = "&Zed"
+        $explorerCommandClsid = "6a1f6b13-3b82-48a1-9e06-7bb0a6d0bffd"
+    }
+    "preview" {
+        $appId = "{{F70E4811-D0E2-4D88-AC99-D63752799F95}"
+        $appIconName = "app-icon-preview"
+        $appName = "Zed Preview"
+        $appMutex = "Zed-Preview-Instance-Mutex"
+        $regValueName = "ZedPreview"
+        $appUserId = "ZedIndustries.Zed.Preview"
+        $appShellNameShort = "&Zed Preview"
+        $explorerCommandClsid = "af8e85ea-fb20-4db2-93cf-56513c1ec697"
+    }
+    "nightly" {
+        $appId = "{{1BDB21D3-14E7-433C-843C-9C97382B2FE0}"
+        $appIconName = "app-icon-nightly"
+        $appName = "Zed Nightly"
+        $appMutex = "Zed-Nightly-Instance-Mutex"
+        $regValueName = "ZedNightly"
+        $appUserId = "ZedIndustries.Zed.Nightly"
+        $appShellNameShort = "&Zed Nightly"
+        $explorerCommandClsid = "266f2cfe-1653-42af-b55c-fe3590c83871"
+    }
+    "dev" {
+        # SUZURI: installer-facing branding only. The exe name, registry key
+        # and AppUserModelID stay Zed's: they are contracts with the code, not
+        # branding. The AppId GUID is Suzuri's own so installs never collide
+        # with a real Zed Dev.
+        $appId = "{{399CDA59-271B-4C3E-B9E8-C478EED45AA6}"
+        $appSetupName = "suzuri-windows-$Architecture"
+        $appIconName = "app-icon-suzuri"
+        $appName = "Suzuri"
+        # SUZURI: the name crates\zed\src\zed\windows_only_instance.rs uses at run time.
+        $appMutex = "Zed-Editor-Dev-Instance-Mutex"
+        $regValueName = "ZedDev"
+        $appUserId = "ZedIndustries.Zed.Dev"
+        $appShellNameShort = "S&uzuri"
+        $explorerCommandClsid = $null
+    }
+    default { throw "Can't bundle installer for $channel." }
+}
+
 function CheckEnvironmentVariables {
     if(-not $env:CI) {
         return
@@ -113,8 +165,6 @@ function PrepareForBundle {
     }
     New-Item -Path "$innoDir" -ItemType Directory -Force
     Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\windows\*" -Destination "$innoDir" -Recurse -Force
-    New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force
-    New-Item -Path "$innoDir\appx" -ItemType Directory -Force
     New-Item -Path "$innoDir\bin" -ItemType Directory -Force
     New-Item -Path "$innoDir\tools" -ItemType Directory -Force
 
@@ -132,19 +182,6 @@ function BuildZedAndItsFriends {
     Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
-    # Build explorer_command_injector.dll
-    switch ($channel) {
-        "stable" {
-            cargo --config .cargo/bundle-config.toml build --release --features stable --no-default-features --package explorer_command_injector --target $target
-        }
-        "preview" {
-            cargo --config .cargo/bundle-config.toml build --release --features preview --no-default-features --package explorer_command_injector --target $target
-        }
-        default {
-            cargo --config .cargo/bundle-config.toml build --release --package explorer_command_injector --target $target
-        }
-    }
-    Copy-Item -Path ".\$CargoOutDir\explorer_command_injector.dll" -Destination "$innoDir\zed_explorer_command_injector.dll" -Force
 }
 
 function BuildRemoteServer {
@@ -173,9 +210,11 @@ function ZipZedAndItsFriendsDebug {
         ".\$CargoOutDir\zed.pdb",
         ".\$CargoOutDir\cli.pdb",
         ".\$CargoOutDir\auto_update_helper.pdb",
-        ".\$CargoOutDir\explorer_command_injector.pdb",
         ".\$CargoOutDir\remote_server.pdb"
     )
+    if ($explorerCommandClsid) {
+        $items += ".\$CargoOutDir\explorer_command.pdb"
+    }
 
     Compress-Archive -Path $items -DestinationPath ".\$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip" -Force
 }
@@ -209,22 +248,25 @@ function UploadToSentry {
 }
 
 function MakeAppx {
-    switch ($channel) {
-        "stable" {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest.xml"
-        }
-        "preview" {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Preview.xml"
-        }
-        default {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Nightly.xml"
-        }
+    New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force
+    New-Item -Path "$innoDir\appx" -ItemType Directory -Force
+    Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\$appIconName.png" -Destination "$innoDir\appx\Logo.png"
+
+    $values = @{
+        PackageName = $appUserId
+        ApplicationId = $regValueName
+        DisplayName = $appName
+        ExplorerCommandClsid = $explorerCommandClsid
     }
-    Copy-Item -Path "$manifestFile" -Destination "$innoDir\make_appx\AppxManifest.xml"
-    # Add makeAppx.exe to Path
+    $manifest = Get-Content -Raw -LiteralPath "$innoDir\AppxManifest.xml.in"
+    foreach ($key in $values.Keys) {
+        $manifest = $manifest.Replace("@$key@", $values[$key])
+    }
+    Set-Content -LiteralPath "$innoDir\make_appx\AppxManifest.xml" -Value $manifest -Encoding utf8
+
+    # Sparse package files resolve against the external install directory, not the archive.
     $sdk = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64"
-    $env:Path += ';' + $sdk
-    makeAppx.exe pack /d "$innoDir\make_appx" /p "$innoDir\zed_explorer_command_injector.appx" /nv
+    & "$sdk\makeappx.exe" pack /d "$innoDir\make_appx" /p "$innoDir\appx\Zed.appx" /nv
 }
 
 function SignZedAndItsFriends {
@@ -232,7 +274,10 @@ function SignZedAndItsFriends {
         return
     }
 
-    $files = "$innoDir\Zed.exe,$innoDir\cli.exe,$innoDir\auto_update_helper.exe,$innoDir\zed_explorer_command_injector.dll,$innoDir\zed_explorer_command_injector.appx"
+    $files = "$innoDir\Zed.exe,$innoDir\cli.exe,$innoDir\auto_update_helper.exe"
+    if ($explorerCommandClsid) {
+        $files += ",$innoDir\appx\explorer_command.dll,$innoDir\appx\Zed.appx"
+    }
     & "$innoDir\sign.ps1" $files
 }
 
@@ -244,8 +289,6 @@ function DownloadConpty {
 }
 
 function CollectFiles {
-    Move-Item -Path "$innoDir\zed_explorer_command_injector.appx" -Destination "$innoDir\appx\zed_explorer_command_injector.appx" -Force
-    Move-Item -Path "$innoDir\zed_explorer_command_injector.dll" -Destination "$innoDir\appx\zed_explorer_command_injector.dll" -Force
     Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\zed.exe" -Force
     Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\zed" -Force
     Move-Item -Path "$innoDir\auto_update_helper.exe" -Destination "$innoDir\tools\auto_update_helper.exe" -Force
@@ -265,73 +308,6 @@ function CollectFiles {
 
 function BuildInstaller {
     $issFilePath = "$innoDir\zed.iss"
-    switch ($channel) {
-        "stable" {
-            $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
-            $appIconName = "app-icon"
-            $appName = "Zed"
-            $appDisplayName = "Zed"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Stable-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "Zed"
-            $appUserId = "ZedIndustries.Zed"
-            $appShellNameShort = "Z&ed"
-            $appAppxFullName = "ZedIndustries.Zed_1.0.0.0_neutral__japxn1gcva8rg"
-        }
-        "preview" {
-            $appId = "{{F70E4811-D0E2-4D88-AC99-D63752799F95}"
-            $appIconName = "app-icon-preview"
-            $appName = "Zed Preview"
-            $appDisplayName = "Zed Preview"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Preview-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedPreview"
-            $appUserId = "ZedIndustries.Zed.Preview"
-            $appShellNameShort = "Z&ed Preview"
-            $appAppxFullName = "ZedIndustries.Zed.Preview_1.0.0.0_neutral__japxn1gcva8rg"
-        }
-        "nightly" {
-            $appId = "{{1BDB21D3-14E7-433C-843C-9C97382B2FE0}"
-            $appIconName = "app-icon-nightly"
-            $appName = "Zed Nightly"
-            $appDisplayName = "Zed Nightly"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Nightly-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedNightly"
-            $appUserId = "ZedIndustries.Zed.Nightly"
-            $appShellNameShort = "Z&ed Editor Nightly"
-            $appAppxFullName = "ZedIndustries.Zed.Nightly_1.0.0.0_neutral__japxn1gcva8rg"
-        }
-        "dev" {
-            # Suzuri branding: installer-facing values only. The mutex, exe
-            # name, AppUserModelID, and appx identity stay Zed's — they are
-            # contracts with the code and AppxManifest, not branding. The
-            # AppId GUID is Suzuri's own so installs never collide with a
-            # real Zed Dev.
-            $appId = "{{399CDA59-271B-4C3E-B9E8-C478EED45AA6}"
-            $appIconName = "app-icon-suzuri"
-            $appName = "Suzuri"
-            $appDisplayName = "Suzuri"
-            $appSetupName = "suzuri-windows-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Editor-Dev-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedDev"
-            $appUserId = "ZedIndustries.Zed.Dev"
-            $appShellNameShort = "S&uzuri"
-            $appAppxFullName = "ZedIndustries.Zed.Dev_1.0.0.0_neutral__japxn1gcva8rg"
-        }
-        default {
-            Write-Error "can't bundle installer for $channel."
-            exit 1
-        }
-    }
 
     # Windows runner 2022 default has iscc in PATH, https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md
     # Currently, we are using Windows 2022 runner.
@@ -344,7 +320,7 @@ function BuildInstaller {
         "OutputDir"      = "$env:ZED_WORKSPACE\target"
         "AppSetupName"   = $appSetupName
         "AppName"        = $appName
-        "AppDisplayName" = $appDisplayName
+        "AppDisplayName" = $appName
         "RegValueName"   = $regValueName
         "AppMutex"       = $appMutex
         "AppExeName"     = $appExeName
@@ -353,12 +329,14 @@ function BuildInstaller {
         "AppUserId"      = $appUserId
         "Version"        = "$env:RELEASE_VERSION"
         "SourceDir"      = "$env:ZED_WORKSPACE"
-        "AppxFullName"   = $appAppxFullName
         # SUZURI: dev is Suzuri, which registers suzuri:// and leaves zed:// to Zed.
         "UrlScheme"      = $(if ($channel -eq "dev") { "suzuri" } else { "zed" })
     }
 
     $defs = @()
+    if ($explorerCommandClsid) {
+        $defs += "/dWithExplorerExtension"
+    }
     foreach ($key in $definitions.Keys) {
         $defs += "/d$key=`"$($definitions[$key])`""
     }
@@ -396,7 +374,11 @@ PrepareForBundle
 GenerateLicenses
 BuildZedAndItsFriends
 BuildRemoteServer
-MakeAppx
+if ($explorerCommandClsid) {
+    cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
+    MakeAppx
+    Copy-Item -Path ".\$CargoOutDir\explorer_command.dll" -Destination "$innoDir\appx\explorer_command.dll" -Force
+}
 SignZedAndItsFriends
 ZipZedAndItsFriendsDebug
 DownloadConpty

@@ -260,6 +260,11 @@ impl<'a> Iterator for CustomHighlightsChunks<'a> {
                 if overridden_by_later_semantic_token {
                     continue;
                 }
+                // SUZURI: See `HighlightKey::Font`.
+                if let HighlightKey::Font(family) = tag {
+                    prefix.font_family = Some(*family);
+                    continue;
+                }
                 prefix.highlight_style = Some(match prefix.highlight_style {
                     Some(active_highlight) => active_highlight.highlight(*style),
                     None => *style,

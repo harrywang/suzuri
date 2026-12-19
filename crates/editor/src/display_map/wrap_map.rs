@@ -1,7 +1,7 @@
 use super::{
     Highlights, TextHighlights,
     dimensions::RowDelta,
-    fold_map::{Chunk, FoldRows},
+    fold_map::{Chunk, ChunkRendererId, FoldRows},
     invisibles::{is_invisible, is_standalone_grapheme, replacement},
     tab_map::{self, TabEdit, TabPoint, TabSnapshot},
 };
@@ -54,7 +54,7 @@ pub struct WrapMap {
     font_with_size: (Font, Pixels),
     // SUZURI: Native line typography must keep wrapping aligned with scaled text.
     line_font_scales: Arc<HashMap<u32, f32>>,
-    // SUZURI: The text highlights that change the font family, so that text
+    // SUZURI: The `HighlightKey::Font` highlights, so that their text
     // wraps at the width it is painted with.
     font_highlights: TextHighlights,
 }
@@ -99,7 +99,7 @@ struct LineFragmentBuilder {
     text_system: Arc<TextSystem>,
     font_id: FontId,
     font_size: Pixels,
-    cached_replacement_widths: HashMap<char, Pixels>,
+    cached_char_widths: HashMap<char, Pixels>,
     // SUZURI: See `push_fragments_in_family`.
     font: Font,
     family_widths: HashMap<&'static str, (FontId, HashMap<char, Pixels>)>,
@@ -112,7 +112,7 @@ impl LineFragmentBuilder {
             text_system,
             font_id,
             font_size,
-            cached_replacement_widths: HashMap::default(),
+            cached_char_widths: HashMap::default(),
             // SUZURI: See `push_fragments_in_family`.
             font: font.clone(),
             family_widths: HashMap::default(),
@@ -197,26 +197,19 @@ impl LineFragmentBuilder {
         }
     }
 
-    /// Shaped width of `text` in the wrap font, summed per character.
-    fn text_width(&self, text: &str) -> Pixels {
-        text.chars()
-            .map(|ch| {
-                self.text_system
-                    .layout_width(self.font_id, self.font_size, ch)
-            })
-            .sum()
+    fn text_width(&mut self, text: &str) -> Pixels {
+        text.chars().map(|ch| self.char_width(ch)).sum()
     }
 
     fn replacement_width(&mut self, ch: char) -> Option<Pixels> {
-        let replacement_char = replacement(ch)?;
-        let width = *self
-            .cached_replacement_widths
-            .entry(replacement_char)
-            .or_insert_with(|| {
-                self.text_system
-                    .layout_width(self.font_id, self.font_size, replacement_char)
-            });
-        Some(width)
+        Some(self.char_width(replacement(ch)?))
+    }
+
+    fn char_width(&mut self, ch: char) -> Pixels {
+        *self.cached_char_widths.entry(ch).or_insert_with(|| {
+            self.text_system
+                .layout_width(self.font_id, self.font_size, ch)
+        })
     }
 }
 
@@ -789,7 +782,7 @@ impl WrapSnapshot {
                 for (i, _) in (edit.new_rows.start..edit.new_rows.end).enumerate() {
                     while let Some(chunk) = remaining.take().or_else(|| chunks.next()) {
                         // SUZURI: See `push_fragments_in_family`.
-                        let family = chunk.highlight_style.and_then(|style| style.font_family);
+                        let family = chunk.font_family;
                         if let Some(ix) = chunk.text.find('\n') {
                             let (prefix, suffix) = chunk.text.split_at(ix + 1);
                             if let Some(family) = family {
@@ -808,17 +801,20 @@ impl WrapSnapshot {
                             });
                             break;
                         } else {
-                            if let Some(renderer) = chunk.renderer.as_ref() {
-                                // SUZURI: a rendered chunk is drawn as one element, so it
-                                // must never be split across wrap rows even before its first
-                                // layout has measured it. Wrapping its text as plain
-                                // characters lets an overlong placeholder (a link label with
-                                // no spaces) be broken mid-word, and a wrap row that starts
-                                // inside a fold placeholder trips `FoldPoint::to_offset`.
-                                // Until measured, estimate the width from the text.
-                                let width = renderer
-                                    .measured_width
-                                    .unwrap_or_else(|| fragment_builder.text_width(chunk.text));
+                            // A fold placeholder is rendered as a single element and the
+                            // fold map can't be sliced in the middle of one, so a placeholder
+                            // long enough to be split must not be wrapped like text while it
+                            // awaits its first layout.
+                            let element_width = chunk.renderer.as_ref().and_then(|renderer| {
+                                renderer.measured_width.or_else(|| {
+                                    let is_splittable_fold =
+                                        matches!(renderer.id, ChunkRendererId::Fold(_))
+                                            && chunk.text.chars().nth(1).is_some();
+                                    is_splittable_fold
+                                        .then(|| fragment_builder.text_width(chunk.text))
+                                })
+                            });
+                            if let Some(width) = element_width {
                                 line_fragments
                                     .push(gpui::LineFragment::element(width, chunk.text.len()));
                             } else if let Some(family) = family {

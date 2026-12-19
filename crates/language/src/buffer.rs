@@ -571,6 +571,9 @@ pub struct Chunk<'a> {
     /// The highlight style that has been applied to this chunk in
     /// the editor.
     pub highlight_style: Option<HighlightStyle>,
+    // SUZURI: Live preview draws inline code in its own font within a line of prose.
+    /// The font family to draw this chunk in, replacing that of the surrounding text.
+    pub font_family: Option<&'static str>,
     /// The severity of diagnostic associated with this chunk, if any.
     pub diagnostic_severity: Option<DiagnosticSeverity>,
     /// A bitset of which characters are tabs in this string.

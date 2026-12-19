@@ -256,7 +256,7 @@ fn note_font(cx: &App) -> Font {
 /// The family inline code is drawn in, when it differs from the note's own:
 /// `markdown_preview.code_font_family`, or the buffer font when that is unset.
 fn inline_code_font_family(cx: &App) -> Option<&'static str> {
-    // A highlight style is `Copy`, so it names its font with a static string.
+    // A highlight key is `Copy`, so it names its font with a static string.
     // Only the families someone picks in settings are ever kept.
     static FAMILIES: LazyLock<parking_lot::Mutex<HashSet<&'static str>>> =
         LazyLock::new(Default::default);
@@ -712,6 +712,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
     editor.register_addon(LivePreviewAddon {
         enabled_override: quarantined.then_some(false),
         note_font_family: None,
+        code_font_family: None,
         image_cache,
         markers: None,
         applied_blocks: Vec::new(),
@@ -813,6 +814,8 @@ struct LivePreviewAddon {
     focus_awaits_mouse_up: bool,
     /// The family `apply_note_font` last put on the editor, if any.
     note_font_family: Option<SharedString>,
+    /// The family inline code is highlighted in, to clear when it changes.
+    code_font_family: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1712,7 +1715,6 @@ fn apply_emphasis_highlights(
             HighlightStyle {
                 color: Some(text_color),
                 background_color: Some(code_background),
-                font_family: inline_code_font_family(cx),
                 ..Default::default()
             },
         ),
@@ -1724,6 +1726,30 @@ fn apply_emphasis_highlights(
             }
             _ => editor.clear_highlights(HighlightKey::MarkdownLivePreview(key), cx),
         }
+    }
+
+    let code_ranges = markers
+        .map(|markers| markers.code.clone())
+        .filter(|ranges| !ranges.is_empty());
+    let family = code_ranges
+        .is_some()
+        .then(|| inline_code_font_family(cx))
+        .flatten();
+    let previous_family = editor
+        .addon_mut::<LivePreviewAddon>()
+        .and_then(|addon| std::mem::replace(&mut addon.code_font_family, family));
+    if let Some(previous) = previous_family
+        && family != Some(previous)
+    {
+        editor.clear_highlights(HighlightKey::Font(previous), cx);
+    }
+    if let (Some(family), Some(ranges)) = (family, code_ranges) {
+        editor.highlight_text(
+            HighlightKey::Font(family),
+            ranges,
+            HighlightStyle::default(),
+            cx,
+        );
     }
 }
 

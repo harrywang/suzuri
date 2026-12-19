@@ -9010,11 +9010,12 @@ fn test_inline_code_is_drawn_and_wrapped_in_the_code_font() {
         });
         cx.executor().run_until_parked();
         cx.update_editor(|editor, _window, cx| {
-            assert!(
-                editor
-                    .text_highlights(HighlightKey::MarkdownLivePreview(CODE), cx)
-                    .is_none()
-            );
+            for key in [
+                HighlightKey::MarkdownLivePreview(CODE),
+                HighlightKey::Font(WIDE_CODE_FONT),
+            ] {
+                assert!(editor.text_highlights(key, cx).is_none(), "{key:?}");
+            }
         });
 
         cx.cx.update(|window, cx| {
