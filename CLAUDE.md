@@ -34,7 +34,7 @@ The fork's own changes are small and additive:
 | Local graph: the notes linked to and from the active note, in a split that follows it (Document → Show Local Graph). Links are read from disk and resolved with live preview's `WikilinkTarget`, so a wikilink is drawn to the note that clicking it opens (markdown-link paths are matched as written, without the filesystem's case folding) | `crates/note_graph/`, `crates/markdown_live_preview/src/markdown_live_preview.rs` (`WikilinkTarget`), `crates/zed/src/main.rs` (`init`) |
 | Concealment + highlight hooks live preview needs | `crates/editor/src/display_map.rs`, `display_map/fold_map.rs`, `fold.rs`, `crates/editor/src/selections_collection.rs` |
 | Native per-line typography and visual row geometry | `crates/editor/src/display_map.rs`, `crates/editor/src/display_map/wrap_map.rs`, `crates/editor/src/editor.rs`, `crates/editor/src/element.rs`, `crates/editor/src/element/header.rs` (sticky scroll keeps base typography), `crates/editor/src/scroll.rs`, `crates/editor/src/scroll/autoscroll.rs`, `crates/terminal_view/src/terminal_element.rs` |
-| Inline code in its own font (`markdown_preview.code_font_family`) within a line of prose: a highlight can name a font family, and soft wrap measures that text in it. `test_inline_code_is_drawn_and_wrapped_in_the_code_font` fails if a merge drops either half | `crates/gpui/src/style.rs` (`HighlightStyle::font_family`), `crates/editor/src/display_map/wrap_map.rs`, `crates/editor/src/display_map.rs` (`refresh_wrap_font_highlight`), `crates/editor/src/editor.rs`, `crates/terminal_view/src/terminal_element.rs` (one initializer) |
+| Inline code in its own font (`markdown_preview.code_font_family`) within a line of prose: the ranges under `HighlightKey::Font(family)` are drawn in that family, and soft wrap measures them in it. It lives in the editor because GPUI's `HighlightStyle` cannot name a font and GPUI is a separate repository (see "GPUI is a git dependency"). `test_inline_code_is_drawn_and_wrapped_in_the_code_font` fails if a merge drops either half | `crates/editor/src/display_map.rs` (`HighlightKey::Font`, `chunk_text_style`, `refresh_wrap_font_highlight`), `display_map/custom_highlights.rs`, `display_map/fold_map.rs` and `display_map/wrap_map.rs`, `crates/editor/src/editor.rs`, `crates/editor/src/element.rs`, `crates/language/src/buffer.rs` (`Chunk::font_family`) |
 | Native heading search reveal and Vim integration regressions | `crates/editor/src/editor.rs` (`selection_is_from_search`), `crates/vim/src/test.rs`, `crates/vim/src/test/native_markdown.rs`, `crates/vim/Cargo.toml` (test-only live-preview dependency) |
 | Optional plain block quote geometry | `crates/markdown/src/markdown.rs` (style overrides preserve shared renderer defaults) |
 | Editable preview navigation | `crates/editor/src/editor.rs` (`RowMotion`, `Addon::blocks_to_reveal_before`; the logic lives in the addon), `crates/vim/src/motion.rs`, `crates/vim/src/vim.rs` (Vim motions bypass editor actions) |
@@ -197,6 +197,7 @@ merge chasing them:
 | `project_panel project_panel_tests::test_focus_follows_mouse_into_blank_area`, `zed tests::test_open_paths_action` | The fork docks the project panel left (`project_panel.dock` in `assets/settings/default.json`, #146). The first test hovers where the right dock would be, and the second asserts the right dock is open. Setting that default back to `"right"` makes both pass (the second also needs `"autosave": "off"`). |
 | `client telemetry::tests::test_telemetry_flush_on_flush_interval`, `test_telemetry_flush_on_max_queue_size`, `test_report_remote_event_tags_origin` | The fork turns Zed's telemetry off (`telemetry.metrics` and `telemetry.diagnostics` in `assets/settings/default.json`), and these tests load the shipped defaults, so no event is ever queued. Setting `"metrics": true` there makes all three pass. |
 | `zed tests::test_action_namespaces` | The test pins the exact set of action namespaces, and the fork adds `pdf_viewer`, `typeset_preview`, `json_canvas`, `note_graph`, and `auto_sync`. |
+| `language syntax_map::syntax_map_tests::test_markdown_injections_with_same_start_and_different_ends` | The fork drops the `latex` injection from `crates/grammars/src/markdown-inline/injections.scm` (#2), because live preview renders math itself, and the test expects that injection's layer. |
 | `collab db_tests::*_postgres` (14) | Need a local Postgres; CI provisions one. |
 
 Anything *else* that fails is worth investigating. Before blaming the merge, check whether
@@ -210,6 +211,16 @@ Conflicts recur in the same handful of registration points (`Cargo.toml` members
 `quick_action_bar/preview.rs`). `git rerere` is enabled, so a resolution once recorded
 replays itself. `README.md` carries `merge=ours` in `.gitattributes` and never conflicts —
 that driver needs `git config merge.ours.driver true` once per clone.
+
+### GPUI is a git dependency
+
+Since the 2026-12-19 merge, GPUI and the crates under it (`sum_tree`, `http_client`,
+`refineable`, `scheduler` and others) come from
+[zed-industries/gpui](https://github.com/zed-industries/gpui) at the revision pinned in
+the root `Cargo.toml`; only `gpui_tokio` is still in `crates/`. The fork has no GPUI
+delta, and adding one would mean keeping a fork of that repository as well, so put the
+change in `editor` or a fork-owned crate instead. GPUI API drift now arrives as a
+revision bump, with no file in the merge diff showing it.
 
 ## Contributing fixes upstream
 

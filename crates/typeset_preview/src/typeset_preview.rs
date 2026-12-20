@@ -1117,13 +1117,13 @@ async fn fetch_to_file(
     if let Some(parent) = directory.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {parent:?}"))?;
     }
-    github_releases::download_server_raw_binary(
+    github_releases::download_server_asset(
         http.executor(),
         http.http_client(),
         url,
         digest,
         directory,
-        file_name,
+        github_releases::ServerAsset::RawBinary(file_name.to_owned()),
     )
     .await
     .with_context(|| format!("downloading {url}"))?;

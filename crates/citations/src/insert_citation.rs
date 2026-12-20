@@ -192,7 +192,7 @@ impl CitationPicker {
                     library_path,
                     format,
                     project_entries: Vec::new(),
-                    project_candidates: Vec::new(),
+                    project_candidates: Arc::default(),
                     matches: Vec::new(),
                     selected_index: 0,
                     chosen: Vec::new(),
@@ -339,7 +339,7 @@ pub struct CitationPickerDelegate {
     project_entries: Vec<BibEntry>,
     /// One per vault entry, in the same order: title, authors, year and key
     /// joined, so a search by author or year finds the entry too.
-    project_candidates: Vec<StringMatchCandidate>,
+    project_candidates: Arc<Vec<StringMatchCandidate>>,
     matches: Vec<Match>,
     selected_index: usize,
     /// The multi-selection, in the order the user picked.
@@ -359,22 +359,24 @@ impl CitationPickerDelegate {
         let mut entries = bibliography.entries().cloned().collect::<Vec<_>>();
         entries.sort_by(|a, b| a.key.cmp(&b.key));
         entries.dedup_by(|a, b| a.key == b.key);
-        self.project_candidates = entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let mut text = String::new();
-                for part in [&entry.title, &entry.authors, &entry.year]
-                    .into_iter()
-                    .flatten()
-                {
-                    text.push_str(part);
-                    text.push(' ');
-                }
-                text.push_str(&entry.key);
-                StringMatchCandidate::new(index, &text)
-            })
-            .collect();
+        self.project_candidates = Arc::new(
+            entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let mut text = String::new();
+                    for part in [&entry.title, &entry.authors, &entry.year]
+                        .into_iter()
+                        .flatten()
+                    {
+                        text.push_str(part);
+                        text.push(' ');
+                    }
+                    text.push_str(&entry.key);
+                    StringMatchCandidate::new(index, &text)
+                })
+                .collect(),
+        );
         self.project_entries = entries;
     }
 
@@ -584,12 +586,12 @@ impl PickerDelegate for CitationPickerDelegate {
                     .collect::<Vec<_>>()
             } else {
                 match_strings(
-                    &candidates,
+                    candidates,
                     &query,
                     false,
                     true,
                     VAULT_RESULT_LIMIT,
-                    &Default::default(),
+                    Default::default(),
                     executor.clone(),
                 )
                 .await
