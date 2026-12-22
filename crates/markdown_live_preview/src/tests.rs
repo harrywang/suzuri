@@ -3886,6 +3886,162 @@ async fn test_escaped_brackets_and_parentheses_stay_text(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_editing_a_table_cell_keeps_its_layout(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let words = "goodbye ".repeat(40);
+    let words = words.trim();
+    cx.set_state(&format!(
+        "ˇplain line\n\n| Left | Right | Center |\n| --- | ---: | :---: |\n\
+         | {words} | {words} | {words} |\n| a | b | c |\n"
+    ));
+    cx.executor().run_until_parked();
+
+    for column in 0..3 {
+        let selector: &'static str = ["mdlp-cell-0-0", "mdlp-cell-0-1", "mdlp-cell-0-2"][column];
+        let rendered = cx.cx.debug_bounds(selector).expect("cell rendered");
+        let line_height = cx.update_editor(|editor, window, cx| {
+            editor
+                .style(cx)
+                .text
+                .line_height_in_pixels(window.rem_size())
+        });
+        assert!(
+            rendered.size.height > line_height * 3.,
+            "the cell must wrap for this test to mean anything: {rendered:?}"
+        );
+
+        // On the second of the cell's lines, near its middle.
+        let press = gpui::point(
+            rendered.center().x,
+            rendered.top() + gpui::px(4.) + line_height * 1.5,
+        );
+        cx.cx
+            .simulate_mouse_down(press, gpui::MouseButton::Left, Modifiers::none());
+        cx.cx
+            .simulate_mouse_up(press, gpui::MouseButton::Left, Modifiers::none());
+        cx.executor().run_until_parked();
+
+        let editing = cx.cx.debug_bounds(selector).expect("cell still drawn");
+        assert_eq!(rendered, editing, "opening {selector} must not resize it");
+
+        let cell_editor = active_cell_editor(&mut cx);
+        let text_and_cursor = |cx: &mut EditorTestContext| {
+            cx.update(|_, cx| {
+                cell_editor.update(cx, |editor, cx| {
+                    let display = editor.display_snapshot(cx);
+                    let cursor = editor
+                        .selections
+                        .newest::<MultiBufferOffset>(&display)
+                        .head();
+                    (editor.text(cx), cursor.0)
+                })
+            })
+        };
+        let (text, cursor) = text_and_cursor(&mut cx);
+        assert_eq!(text, words);
+
+        // The open editor resolves the same press by its own layout, so it
+        // agrees only if the text did not move under the pointer. It rounds to
+        // the nearer side of a character, where rendered text takes the left.
+        cx.cx
+            .simulate_mouse_down(press, gpui::MouseButton::Left, Modifiers::none());
+        cx.cx
+            .simulate_mouse_up(press, gpui::MouseButton::Left, Modifiers::none());
+        cx.executor().run_until_parked();
+        assert_eq!(active_cell_editor(&mut cx), cell_editor);
+        let (_, cursor_in_editor) = text_and_cursor(&mut cx);
+        assert!(
+            cursor > 0 && cursor < words.len() && cursor.abs_diff(cursor_in_editor) <= 1,
+            "{selector}: opened at {cursor}, but the press is at {cursor_in_editor}"
+        );
+
+        cx.update_editor(|editor, _, cx| commit_active_cell(editor, cx));
+        cx.executor().run_until_parked();
+    }
+    assert_eq!(cx.buffer_text().matches("goodbye").count(), 120);
+}
+
+fn active_cell_editor(cx: &mut EditorTestContext) -> Entity<Editor> {
+    cx.update_editor(|editor, _, _| {
+        editor
+            .addon::<LivePreviewAddon>()
+            .and_then(|addon| addon.active_cell.as_ref())
+            .expect("a cell is being edited")
+            .editor
+            .clone()
+    })
+}
+
+#[gpui::test]
+async fn test_table_cell_grows_while_it_is_edited(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state("ˇplain line\n\n| Field | Note |\n| --- | --- |\n| a | b |\n");
+    cx.executor().run_until_parked();
+    let before = cx.cx.debug_bounds("mdlp-cell-0-1").expect("cell rendered");
+    cx.cx
+        .simulate_mouse_down(before.center(), gpui::MouseButton::Left, Modifiers::none());
+    cx.cx
+        .simulate_mouse_up(before.center(), gpui::MouseButton::Left, Modifiers::none());
+    cx.executor().run_until_parked();
+
+    cx.cx.simulate_input(" and many more words than fit");
+    cx.executor().run_until_parked();
+    let after = cx.cx.debug_bounds("mdlp-cell-0-1").expect("cell drawn");
+    assert_eq!(after.size.width, before.size.width);
+    assert!(
+        after.size.height > before.size.height * 1.5,
+        "typing past the column must grow the row, got {before:?} then {after:?}"
+    );
+
+    cx.cx.dispatch_action(editor::actions::Newline);
+    cx.executor().run_until_parked();
+    assert!(
+        cx.buffer_text()
+            .contains("| b and many more words than fit |"),
+        "Enter must commit the cell: {}",
+        cx.buffer_text()
+    );
+}
+
+#[test]
+fn test_cell_press_offsets_map_to_the_source() {
+    let source = r"see [[Method\|the method]] then $x^2$ and [[B]] end";
+    let (text, rewrites) = rewrite_wikilinks_as_links(source);
+    let mapped = |needle: &str| {
+        let segment_offset = split_cell_math(&text)
+            .into_iter()
+            .find_map(|segment| match segment {
+                CellSegment::Text { text, start, .. } => {
+                    text.find(needle).map(|offset| start + offset)
+                }
+                CellSegment::Math { .. } => None,
+            })
+            .expect("the needle is in a text run");
+        offset_before_rewrites(&rewrites, segment_offset)
+    };
+    for needle in ["see", "then", "and", "end"] {
+        assert_eq!(Some(mapped(needle)), source.find(needle), "{needle}");
+    }
+    assert_eq!(
+        Some(mapped("method](")),
+        source.find(" then"),
+        "a press inside a wikilink lands after it"
+    );
+
+    let formula_end = split_cell_math(&text)
+        .into_iter()
+        .find_map(|segment| match segment {
+            CellSegment::Math { end, .. } => Some(end),
+            CellSegment::Text { .. } => None,
+        })
+        .expect("a formula");
+    assert_eq!(
+        Some(offset_before_rewrites(&rewrites, formula_end)),
+        source.find(" and")
+    );
+}
+
+#[gpui::test]
 async fn test_table_cell_br_breaks_the_line(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
     cx.set_state(indoc::indoc! {"
@@ -3948,7 +4104,7 @@ async fn test_table_cells_fill_their_row(cx: &mut TestAppContext) {
 #[test]
 fn test_wikilink_display_text_in_cells() {
     // The display text `wikilink_link_text` labels each link with.
-    let wikilink_display_text = |text| replace_wikilinks(text, |_, display| display.to_string());
+    let wikilink_display_text = |text| replace_wikilinks(text, |_, display| display.to_string()).0;
     // Matches what `scan_wikilinks` conceals to outside a table.
     assert_eq!(wikilink_display_text("[[reading-list]]"), "reading-list");
     assert_eq!(wikilink_display_text("[[note|alias]]"), "alias");
@@ -8070,8 +8226,9 @@ fn test_split_cell_math() {
                     text,
                     space_before,
                     space_after,
+                    ..
                 } => format!("text({text}, {space_before}, {space_after})"),
-                CellSegment::Math(source) => format!("math({source})"),
+                CellSegment::Math { source, .. } => format!("math({source})"),
             })
             .collect::<Vec<_>>()
     };
@@ -8263,7 +8420,7 @@ async fn test_table_with_math_pipes_renders_and_edits(cx: &mut TestAppContext) {
         table.rows[0][3].clone()
     });
     let editor = cx.editor.downgrade();
-    cx.update(|window, cx| start_cell_edit(editor, cell, window, cx));
+    cx.update(|window, cx| start_cell_edit(editor, cell, None, window, cx));
     cx.update_editor(|editor, window, cx| {
         let cell = editor
             .addon::<LivePreviewAddon>()

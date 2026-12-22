@@ -31,7 +31,7 @@ use gpui::{
     App, AppContext as _, ClipboardItem, Context, ElementId, Empty, Entity, Focusable as _, Font,
     FontWeight, HighlightStyle, Hsla, ImageSource, IntoElement, MouseButton, MouseDownEvent,
     Resource, RetainAllImageCache, SharedString, SharedUri, StrikethroughStyle, Subscription,
-    TextStyleRefinement, UnderlineStyle, WeakEntity, Window, actions, rems, svg,
+    TextAlign, TextStyleRefinement, UnderlineStyle, WeakEntity, Window, actions, rems, svg,
 };
 use language::LanguageName;
 use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
@@ -1308,6 +1308,16 @@ enum CellAlignment {
     Right,
 }
 
+impl CellAlignment {
+    fn text_align(self) -> TextAlign {
+        match self {
+            CellAlignment::None | CellAlignment::Left => TextAlign::Left,
+            CellAlignment::Center => TextAlign::Center,
+            CellAlignment::Right => TextAlign::Right,
+        }
+    }
+}
+
 impl TableStructure {
     /// All cell ranges in reading order, for Tab navigation.
     fn cells_in_order(&self) -> Vec<Range<Anchor>> {
@@ -2330,26 +2340,33 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     let start = range.start.to_offset(&snapshot);
                     let end = range.end.to_offset(&snapshot);
                     let text: String = snapshot.text_for_range(start..end).collect();
-                    let text = wikilink_link_text(text.trim()).into_owned();
+                    let (text, rewrites) = rewrite_wikilinks_as_links(text.trim());
+                    let rewrites: Arc<[WikilinkRewrite]> = rewrites.into();
                     split_cell_math(&text)
                         .into_iter()
                         .map(|piece| match piece {
                             CellSegment::Text {
                                 text,
+                                start,
                                 space_before,
                                 space_after,
                             } => CellPiece::Text {
                                 markdown: cell_markdown(text, cx),
+                                start,
+                                rewrites: rewrites.clone(),
                                 space_before,
                                 space_after,
                             },
-                            CellSegment::Math(source) => {
+                            CellSegment::Math { source, end } => {
                                 let key = MathKey {
                                     source: SharedString::from(source.to_string()),
                                     style: MathStyle::Inline,
                                 };
                                 request_math_render(key.clone(), cx);
-                                CellPiece::Math(key)
+                                CellPiece::Math {
+                                    key,
+                                    source_end: offset_before_rewrites(&rewrites, end),
+                                }
                             }
                         })
                         .collect::<Vec<_>>()
@@ -3963,6 +3980,11 @@ const RENDERED_WIKILINK_SCHEME: &str = "suzuri-wikilink:";
 /// which the widget can open. A target or label that markdown link syntax
 /// cannot carry falls back to the plain display text.
 fn wikilink_link_text(text: &str) -> Cow<'_, str> {
+    rewrite_wikilinks_as_links(text).0
+}
+
+/// `wikilink_link_text`, with where each wikilink went.
+fn rewrite_wikilinks_as_links(text: &str) -> (Cow<'_, str>, Vec<WikilinkRewrite>) {
     replace_wikilinks(text, |inner, display| {
         let target = match inner.find('|') {
             // Inside a pipe table the alias pipe is escaped as `\|`.
@@ -3984,9 +4006,13 @@ fn wikilink_link_text(text: &str) -> Cow<'_, str> {
 /// Rewrites each `[[..]]` in `text` to `replacement(inner, display)`, where
 /// `display` is what concealment shows for it. Embeds (`![[..]]`) and code
 /// spans are left raw, matching `scan_wikilinks`.
-fn replace_wikilinks(text: &str, replacement: impl Fn(&str, &str) -> String) -> Cow<'_, str> {
+fn replace_wikilinks(
+    text: &str,
+    replacement: impl Fn(&str, &str) -> String,
+) -> (Cow<'_, str>, Vec<WikilinkRewrite>) {
+    let mut rewrites = Vec::new();
     if !text.contains("[[") {
-        return Cow::Borrowed(text);
+        return (Cow::Borrowed(text), rewrites);
     }
     let code_spans = code_span_ranges(text);
     let mut out = String::new();
@@ -4021,14 +4047,39 @@ fn replace_wikilinks(text: &str, replacement: impl Fn(&str, &str) -> String) -> 
             None => inner,
         };
         out.push_str(&text[copied..open]);
+        let rewritten_start = out.len();
         out.push_str(&replacement(inner, display));
         copied = close + 2;
+        rewrites.push(WikilinkRewrite {
+            source: open..copied,
+            rewritten: rewritten_start..out.len(),
+        });
     }
     if copied == 0 {
-        return Cow::Borrowed(text);
+        return (Cow::Borrowed(text), rewrites);
     }
     out.push_str(&text[copied..]);
-    Cow::Owned(out)
+    (Cow::Owned(out), rewrites)
+}
+
+/// Where `replace_wikilinks` put one wikilink's replacement.
+#[derive(Clone, Debug)]
+struct WikilinkRewrite {
+    source: Range<usize>,
+    rewritten: Range<usize>,
+}
+
+/// Maps an offset in rewritten text back to the text the wikilinks came from.
+/// An offset inside a replacement maps to the end of its wikilink.
+fn offset_before_rewrites(rewrites: &[WikilinkRewrite], offset: usize) -> usize {
+    match rewrites
+        .iter()
+        .rev()
+        .find(|rewrite| rewrite.rewritten.start < offset)
+    {
+        Some(rewrite) => rewrite.source.end + offset.saturating_sub(rewrite.rewritten.end),
+        None => offset,
+    }
 }
 
 /// A table column's size in characters of the buffer font.
@@ -4178,11 +4229,13 @@ fn fit_table_column_widths(
     widths
 }
 
-/// Starts editing a table cell: mounts a focused single-line editor over it,
-/// committing on enter/tab/blur and cancelling on escape.
+/// Starts editing a table cell: mounts a focused editor over it, committing on
+/// enter/tab/blur and cancelling on escape. The cursor starts at byte `cursor`
+/// of the cell's trimmed source, or at its end.
 fn start_cell_edit(
     weak_editor: WeakEntity<Editor>,
     cell_range: Range<Anchor>,
+    cursor: Option<usize>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -4200,24 +4253,45 @@ fn start_cell_edit(
         return;
     };
     let all_cells = structure.cells_in_order();
-    let Some(cell_range) = all_cells
+    let Some((cell_index, cell_range)) = all_cells
         .iter()
-        .find(|candidate| {
+        .enumerate()
+        .find(|(_, candidate)| {
             let start = candidate.start.to_offset(&snapshot);
             let end = candidate.end.to_offset(&snapshot);
             start <= stale_start && stale_start <= end
         })
-        .cloned()
+        .map(|(index, range)| (index, range.clone()))
     else {
         return;
     };
+    // `cells_in_order` puts the header first, one cell per column.
+    let alignment = structure
+        .alignments
+        .get(cell_index % structure.header.len().max(1))
+        .copied()
+        .unwrap_or(CellAlignment::None);
     let start = cell_range.start.to_offset(&snapshot);
     let end = cell_range.end.to_offset(&snapshot);
     let text: String = snapshot.text_for_range(start..end).collect();
 
     let cell_editor = cx.new(|cx| {
-        let mut editor = Editor::single_line(window, cx);
+        let mut editor = Editor::auto_height_unbounded(1, window, cx);
+        editor.set_soft_wrap();
+        editor.set_offset_content(false, cx);
+        editor.set_text_style_refinement(TextStyleRefinement {
+            color: Some(cx.theme().colors().text),
+            text_align: Some(alignment.text_align()),
+            ..note_typography(cx)
+        });
         editor.set_text(text.trim(), window, cx);
+        if let Some(cursor) = cursor {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let cursor = snapshot.clip_offset(MultiBufferOffset(cursor), text::Bias::Left);
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([cursor..cursor])
+            });
+        }
         editor
     });
 
@@ -4269,7 +4343,7 @@ fn start_cell_edit(
                 })
                 .log_err();
                 match next {
-                    Some(next) => start_cell_edit(weak.clone(), next, window, cx),
+                    Some(next) => start_cell_edit(weak.clone(), next, None, window, cx),
                     None => {
                         weak.update(cx, |editor, cx| refocus_main_editor(editor, window, cx))
                             .log_err();
@@ -5121,10 +5195,16 @@ fn apply_table_structural_change(
 enum CellSegment<'a> {
     Text {
         text: &'a str,
+        /// Where `text` starts in the cell.
+        start: usize,
         space_before: bool,
         space_after: bool,
     },
-    Math(&'a str),
+    Math {
+        source: &'a str,
+        /// Where the formula, closing delimiter included, ends in the cell.
+        end: usize,
+    },
 }
 
 /// Splits a cell's text around its `$...$` and `\(...\)` formulas, with the
@@ -5136,6 +5216,7 @@ fn split_cell_math(text: &str) -> Vec<CellSegment<'_>> {
     if formulas.is_empty() {
         return vec![CellSegment::Text {
             text,
+            start: 0,
             space_before: false,
             space_after: false,
         }];
@@ -5145,15 +5226,18 @@ fn split_cell_math(text: &str) -> Vec<CellSegment<'_>> {
     let mut cursor = 0;
     for (construct, source) in formulas {
         if let Some(between) = text.get(cursor..construct.start) {
-            push_cell_text(&mut segments, between);
+            push_cell_text(&mut segments, between, cursor);
         }
         if let Some(source) = text.get(source) {
-            segments.push(CellSegment::Math(source));
+            segments.push(CellSegment::Math {
+                source,
+                end: construct.end,
+            });
         }
         cursor = construct.end;
     }
     if let Some(rest) = text.get(cursor..) {
-        push_cell_text(&mut segments, rest);
+        push_cell_text(&mut segments, rest, cursor);
     }
     segments
 }
@@ -5276,13 +5360,14 @@ fn closes_before_digit(text: &str, close_end: usize) -> bool {
         .is_some_and(|character| character.is_ascii_digit())
 }
 
-fn push_cell_text<'a>(segments: &mut Vec<CellSegment<'a>>, text: &'a str) {
+fn push_cell_text<'a>(segments: &mut Vec<CellSegment<'a>>, text: &'a str, start: usize) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return;
     }
     segments.push(CellSegment::Text {
         text: trimmed,
+        start: start + text.len() - text.trim_start().len(),
         space_before: text.starts_with(char::is_whitespace),
         space_after: text.ends_with(char::is_whitespace),
     });
@@ -5292,26 +5377,42 @@ fn push_cell_text<'a>(segments: &mut Vec<CellSegment<'a>>, text: &'a str) {
 enum CellPiece {
     Text {
         markdown: Entity<Markdown>,
+        /// Where the run starts in the cell, once its wikilinks are rewritten.
+        start: usize,
+        rewrites: Arc<[WikilinkRewrite]>,
         space_before: bool,
         space_after: bool,
     },
-    Math(MathKey),
+    Math {
+        key: MathKey,
+        /// Where the formula ends in the cell's source.
+        source_end: usize,
+    },
 }
 
 fn render_cell_pieces(
     cell_id: SharedString,
     pieces: &[CellPiece],
-    markdown_element: &dyn Fn(&Entity<Markdown>) -> MarkdownElement,
+    pressed_offset: &Rc<std::cell::Cell<Option<usize>>>,
+    markdown_element: &dyn Fn(&Entity<Markdown>, usize, &Arc<[WikilinkRewrite]>) -> MarkdownElement,
 ) -> AnyElement {
     // `min_w_0` is load-bearing: as a flex item the markdown container would
     // otherwise take its min-content width, which for text measured without a
     // definite width is the whole unwrapped line. The cell itself still
     // shrinks to its column share, so long content spills over the border
     // instead of wrapping.
-    if let [CellPiece::Text { markdown, .. }] = pieces {
+    if let [
+        CellPiece::Text {
+            markdown,
+            start,
+            rewrites,
+            ..
+        },
+    ] = pieces
+    {
         return div()
             .min_w_0()
-            .child(markdown_element(markdown))
+            .child(markdown_element(markdown, *start, rewrites))
             .into_any_element();
     }
     h_flex()
@@ -5321,6 +5422,8 @@ fn render_cell_pieces(
             match piece {
                 CellPiece::Text {
                     markdown,
+                    start,
+                    rewrites,
                     space_before,
                     space_after,
                 } => div()
@@ -5333,12 +5436,14 @@ fn render_cell_pieces(
                     .when(*space_after && index + 1 < pieces.len(), |this| {
                         this.mr(rems(0.3))
                     })
-                    .child(markdown_element(markdown))
+                    .child(markdown_element(markdown, *start, rewrites))
                     .into_any_element(),
-                CellPiece::Math(key) => {
+                CellPiece::Math { key, source_end } => {
                     let key = key.clone();
+                    let source_end = *source_end;
+                    let pressed_offset = pressed_offset.clone();
                     let piece_id = SharedString::from(format!("{cell_id}-piece-{index}"));
-                    at_editor_font_size(move |font_size, cx| {
+                    let formula = at_editor_font_size(move |font_size, cx| {
                         match cx
                             .try_global::<MathCache>()
                             .and_then(|cache| cache.entries.get(&key))
@@ -5384,11 +5489,59 @@ fn render_cell_pieces(
                                 cx,
                             ),
                         }
-                    })
-                    .into_any_element()
+                    });
+                    div()
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            pressed_offset.set(Some(source_end));
+                        })
+                        .child(formula)
+                        .into_any_element()
                 }
             }
         }))
+        .into_any_element()
+}
+
+/// Draws a cell's editor over the exact area its rendered text had, so that
+/// opening a cell neither rewraps the text nor moves it.
+fn render_cell_editor(
+    editor: Entity<Editor>,
+    content_width: Pixels,
+    alignment: CellAlignment,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    // An auto-height editor wraps two `em_width`s short of its own width, which
+    // would send the last word of a full line to the next one. Give it that
+    // much more room than the text had, and clip what hangs over.
+    let wrap_reserve = {
+        let font_size = theme_settings::ThemeSettings::get_global(cx).buffer_font_size(cx);
+        let text_system = window.text_system();
+        let font_id = text_system.resolve_font(&note_font(cx));
+        text_system
+            .em_width(font_id, font_size)
+            .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size))
+            * 2.
+    };
+    let overhang_left = match alignment {
+        CellAlignment::Center => wrap_reserve / 2.,
+        CellAlignment::Right => wrap_reserve,
+        _ => gpui::px(0.),
+    };
+    // Reaching into the cell's right padding leaves room for a cursor at the
+    // end of a full line.
+    div()
+        .flex_none()
+        .w(content_width + window.rem_size() / 2.)
+        .mr(rems(-0.5))
+        .overflow_hidden()
+        .child(
+            div()
+                .debug_selector(|| "mdlp-cell-editor".into())
+                .w(content_width + wrap_reserve)
+                .ml(-overhang_left)
+                .child(editor),
+        )
         .into_any_element()
 }
 
@@ -5405,6 +5558,11 @@ fn render_table_block(
         let style = {
             let mut style = block_markdown_style(block_cx.window, block_cx.app);
             style.height_is_multiple_of_line_height = true;
+            // An editor rounds its line height to whole pixels and rendered
+            // markdown does not, so a wrapped cell would change height
+            // whenever its editor opens.
+            style.base_text_style.line_height = block_cx.line_height.into();
+            style.container_style.text.line_height = Some(block_cx.line_height.into());
             style
         };
         let gutter_width =
@@ -5428,19 +5586,30 @@ fn render_table_block(
             (visible_width - gutter_width - block_cx.margins.right - gpui::px(38.))
                 .max(gpui::px(200.));
         let colors = block_cx.app.theme().colors().clone();
-        let text_pressed = Rc::new(std::cell::Cell::new(false));
-        let cell_markdown_element = |markdown: &Entity<Markdown>| {
+        // Where in its cell's source the current press landed, once a piece of
+        // the cell has claimed it.
+        let pressed_offset = Rc::new(std::cell::Cell::new(None::<usize>));
+        let cell_markdown_element = |markdown: &Entity<Markdown>,
+                                     start: usize,
+                                     rewrites: &Arc<[WikilinkRewrite]>,
+                                     alignment: CellAlignment| {
             let editor = editor.clone();
-            let text_pressed = text_pressed.clone();
-            MarkdownElement::new(markdown.clone(), style.clone())
+            let pressed_offset = pressed_offset.clone();
+            let rewrites = rewrites.clone();
+            let mut style = style.clone();
+            style.base_text_style.text_align = alignment.text_align();
+            MarkdownElement::new(markdown.clone(), style)
                 .on_url_click(move |url, window, cx| {
                     open_rendered_link(&editor, &url, None, window, cx)
                 })
                 // Reported only for a press off any link. Blocking it keeps
                 // the markdown from taking focus for a selection; the cell's
                 // own press handler opens the cell editor instead.
-                .on_source_click(move |_, _, _, _| {
-                    text_pressed.set(true);
+                .on_source_click(move |source_index, _, _, _| {
+                    pressed_offset.set(Some(offset_before_rewrites(
+                        &rewrites,
+                        start + source_index,
+                    )));
                     true
                 })
         };
@@ -5727,7 +5896,14 @@ fn render_table_block(
                 });
 
             if is_active && let Some(active_editor) = active_editor.clone() {
-                cell = cell.child(div().w_full().child(active_editor));
+                let border_width = gpui::px(if column == 0 { 2. } else { 1. });
+                cell = cell.child(render_cell_editor(
+                    active_editor,
+                    width - block_cx.window.rem_size() - border_width,
+                    alignment,
+                    block_cx.window,
+                    block_cx.app,
+                ));
             } else if is_sentinel {
                 // Clicking a cell the source omitted first rewrites the table
                 // in normalized form so the cell exists to edit.
@@ -5766,22 +5942,25 @@ fn render_table_block(
                         )
                         .into(),
                         pieces,
-                        &cell_markdown_element,
+                        &pressed_offset,
+                        &|markdown, start, rewrites| {
+                            cell_markdown_element(markdown, start, rewrites, alignment)
+                        },
                     ))
                     .cursor_text()
                     .on_mouse_down(MouseButton::Left, {
-                        let text_pressed = text_pressed.clone();
+                        let pressed_offset = pressed_offset.clone();
                         move |_, window, cx| {
                             cx.stop_propagation();
                             // The cell's markdown sees the press first and
                             // claims any press on its text. One it did not
                             // report as plain text landed on a link, which it
                             // opens on release, so the cell stays rendered.
-                            let pressed_plain_text = text_pressed.replace(false);
-                            if window.default_prevented() && !pressed_plain_text {
+                            let cursor = pressed_offset.take();
+                            if window.default_prevented() && cursor.is_none() {
                                 return;
                             }
-                            start_cell_edit(weak.clone(), cell_range.clone(), window, cx);
+                            start_cell_edit(weak.clone(), cell_range.clone(), cursor, window, cx);
                         }
                     });
             }
@@ -8711,6 +8890,22 @@ fn image_context_menu(
     })
 }
 
+/// Rendered prose, and the editor of a table cell, must retain the source
+/// editor's metrics rather than the UI typography that `MarkdownFont::Editor`
+/// and small editors use.
+fn note_typography(cx: &App) -> TextStyleRefinement {
+    let settings = theme_settings::ThemeSettings::get_global(cx);
+    TextStyleRefinement {
+        font_family: Some(note_font(cx).family),
+        font_features: Some(settings.buffer_font.features.clone()),
+        font_fallbacks: settings.buffer_font.fallbacks.clone(),
+        font_size: Some(settings.buffer_font_size(cx).into()),
+        font_weight: Some(settings.buffer_font.weight),
+        line_height: Some(gpui::relative(settings.buffer_line_height.value())),
+        ..Default::default()
+    }
+}
+
 fn block_markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
     let mut style = MarkdownStyle::themed(MarkdownFont::Editor, window, cx);
     // A quote marker needs foreground contrast; theme borders can blend into the editor background.
@@ -8727,17 +8922,7 @@ fn block_markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
         };
     let settings = theme_settings::ThemeSettings::get_global(cx);
     let font_family = note_font(cx).family;
-    // Rendered prose must retain the source editor's metrics rather than the
-    // UI typography that MarkdownFont::Editor uses for general Markdown views.
-    let typography = TextStyleRefinement {
-        font_family: Some(font_family.clone()),
-        font_features: Some(settings.buffer_font.features.clone()),
-        font_fallbacks: settings.buffer_font.fallbacks.clone(),
-        font_size: Some(settings.buffer_font_size(cx).into()),
-        font_weight: Some(settings.buffer_font.weight),
-        line_height: Some(gpui::relative(settings.buffer_line_height.value())),
-        ..Default::default()
-    };
+    let typography = note_typography(cx);
     style.base_text_style.refine(&typography);
     style.base_text_style.font_fallbacks = settings.buffer_font.fallbacks.clone();
     style.container_style.text = typography;
