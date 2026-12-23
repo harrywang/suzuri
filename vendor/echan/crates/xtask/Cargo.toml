@@ -1,0 +1,26 @@
+[package]
+name = "xtask"
+description = "Repository automation and verification for echan."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+echan = { workspace = true }
+echan-model = { workspace = true }
+echan-source = { workspace = true }
+roxmltree = "0.20"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+# This package does not inherit workspace lints: echan defines none, and a
+# path dependency built inside a host workspace should not pick up its policy.
+[lints]

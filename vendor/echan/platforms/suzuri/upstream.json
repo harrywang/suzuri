@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/harrywang/suzuri",
+  "commit": "be7fddaf783787f2cfb8de602382b6bfde4bbbe1",
+  "version": "0.9.0",
+  "recorded": "2026-12-23",
+  "integration_branch": "feat/echarts-preview",
+  "integration_commit": "987ca0fef6376fbd7668e7e915948e45612ee5e3",
+  "integration_note": "Rebased onto Suzuri 0.9.0, which resolves GPUI from its pinned git repository instead of the in-tree path crate. The vendored echan workspace follows that git source, so echan-gpu and the host share one gpui package. Chart blocks reserve their canvas height, fit rasters to one document-wide budget, share a fair two-slot raster semaphore per editor, and paint an empty reserved canvas while a raster is in flight. Cancelled charts release their slots, and the Markdown preview pane repaints when its document changes."
+}

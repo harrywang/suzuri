@@ -1,0 +1,18 @@
+[package]
+name = "echan"
+description = "Public facade for the echan ECharts renderer."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+echan-core = { workspace = true }
+echan-model = { workspace = true }
+echan-render = { workspace = true }
+
+# This package does not inherit workspace lints: echan defines none, and a
+# path dependency built inside a host workspace should not pick up its policy.
+[lints]

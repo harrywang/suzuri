@@ -1,8 +1,13 @@
+mod echarts;
 pub mod html;
 mod mermaid;
 pub mod parser;
 mod path_range;
 mod selection;
+
+/// Shared raster policy for documents rendered as several [`Markdown`]
+/// entities (the live preview renders one per block).
+pub use echarts::EchartsRasterBudget;
 
 use base64::Engine as _;
 use gpui::EdgesRefinement;
@@ -10,6 +15,7 @@ use gpui::HitboxBehavior;
 use gpui::UnderlineStyle;
 use language::LanguageName;
 
+use echarts::{EchartsState, ParsedEchartsChart, extract_echarts_charts, render_echarts_chart};
 use log::Level;
 use mermaid::{
     MermaidState, ParsedMarkdownMermaidDiagram, extract_mermaid_diagrams, render_mermaid_diagram,
@@ -24,7 +30,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::mem;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,7 +51,7 @@ use language::{
 use parser::CodeBlockMetadata;
 use parser::{
     MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMetadataBlock, parse_links_only,
-    parse_markdown_with_options,
+    parse_markdown_with_echarts, parse_markdown_with_options,
 };
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 use sum_tree::TreeMap;
@@ -102,6 +108,23 @@ pub struct HeadingLevelStyles {
     pub h4: Option<TextStyleRefinement>,
     pub h5: Option<TextStyleRefinement>,
     pub h6: Option<TextStyleRefinement>,
+}
+
+/// Vertical padding a fenced code block adds above and below its content.
+const CODE_BLOCK_VERTICAL_PADDING: f32 = 8.0;
+/// Vertical border a fenced code block adds above and below its content.
+const CODE_BLOCK_VERTICAL_BORDER: f32 = 1.0;
+/// Vertical space a fenced code block adds around its content (padding plus
+/// border). Fixed-height blocks reserve editor rows with this inset so the
+/// block layout matches the element the editor actually measures.
+pub const CODE_BLOCK_VERTICAL_INSET: f32 =
+    2.0 * (CODE_BLOCK_VERTICAL_PADDING + CODE_BLOCK_VERTICAL_BORDER);
+
+/// Editor rows a fixed-height code block occupies, including the block's
+/// vertical padding and border. The editor rounds a block's pixel height up to
+/// the next line, so pass the same rounded line height there.
+pub fn code_block_rows_for_height(content_height: f32, line_height: f32) -> u32 {
+    (((content_height + CODE_BLOCK_VERTICAL_INSET) / line_height).ceil() as u32).max(1)
 }
 
 #[derive(Clone)]
@@ -269,10 +292,14 @@ impl MarkdownStyle {
             code_block_overflow_x_scroll: true,
             code_block: StyleRefinement {
                 padding: EdgesRefinement {
-                    top: Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(8.)))),
+                    top: Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
+                        CODE_BLOCK_VERTICAL_PADDING,
+                    )))),
                     left: Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(8.)))),
                     right: Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(8.)))),
-                    bottom: Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(8.)))),
+                    bottom: Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
+                        CODE_BLOCK_VERTICAL_PADDING,
+                    )))),
                 },
                 margin: EdgesRefinement {
                     top: Some(Length::Definite(px(8.).into())),
@@ -282,10 +309,10 @@ impl MarkdownStyle {
                 },
                 border_style: Some(BorderStyle::Solid),
                 border_widths: EdgesRefinement {
-                    top: Some(AbsoluteLength::Pixels(px(1.))),
+                    top: Some(AbsoluteLength::Pixels(px(CODE_BLOCK_VERTICAL_BORDER))),
                     left: Some(AbsoluteLength::Pixels(px(1.))),
                     right: Some(AbsoluteLength::Pixels(px(1.))),
-                    bottom: Some(AbsoluteLength::Pixels(px(1.))),
+                    bottom: Some(AbsoluteLength::Pixels(px(CODE_BLOCK_VERTICAL_BORDER))),
                 },
                 border_color: Some(colors.border_variant),
                 background: Some(colors.editor_background.into()),
@@ -523,7 +550,9 @@ pub struct Markdown {
     fallback_code_block_language: Option<LanguageName>,
     options: MarkdownOptions,
     mermaid_state: MermaidState,
+    echarts_state: EchartsState,
     _mermaid_theme_subscription: Option<Subscription>,
+    _echarts_theme_subscription: Option<Subscription>,
     /// Per-diagram view state (current tab, zoom, scroll position, and pending
     /// debounced re-raster) keyed by source offset. Distinct from
     /// [`MermaidState`], which caches the rendered diagrams themselves keyed by
@@ -540,16 +569,20 @@ pub struct Markdown {
     active_search_highlight: Option<usize>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct MarkdownOptions {
     pub parse_links_only: bool,
     pub parse_html: bool,
     pub render_mermaid_diagrams: bool,
+    pub render_echarts_charts: bool,
     pub parse_heading_slugs: bool,
     pub render_metadata_blocks: bool,
     /// Defers parsing until the first [`MarkdownElement`] layout or [`Markdown::ensure_parsed`].
     /// After parsing starts, source updates parse eagerly even when off-screen.
     pub defer_parsing: bool,
+    /// Directory of the document, used to resolve `external=` ECharts sources.
+    /// `None` for in-memory documents without a file.
+    pub echarts_source_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -726,6 +759,15 @@ impl Markdown {
         } else {
             None
         };
+        let echarts_theme_subscription = if options.render_echarts_charts {
+            Some(
+                cx.observe_global::<theme::GlobalTheme>(|this: &mut Self, cx| {
+                    this.invalidate_echarts_cache(cx);
+                }),
+            )
+        } else {
+            None
+        };
         let mut this = Self {
             source,
             selection: Selection::default(),
@@ -744,7 +786,9 @@ impl Markdown {
             fallback_code_block_language,
             options,
             mermaid_state: MermaidState::default(),
+            echarts_state: EchartsState::default(),
             _mermaid_theme_subscription: theme_subscription,
+            _echarts_theme_subscription: echarts_theme_subscription,
             mermaid_views: HashMap::default(),
             copied_code_blocks: HashSet::default(),
             wrapped_code_blocks: HashSet::default(),
@@ -813,6 +857,27 @@ impl Markdown {
             },
             cx,
         );
+        cx.notify();
+    }
+
+    /// Shares one document's raster scale and concurrency slots with every
+    /// block entity that renders it. The live preview calls this when it
+    /// creates a block's [`Markdown`] so a document's charts queue behind the
+    /// same limit instead of each block admitting its own rasters.
+    pub fn set_echarts_raster_budget(&mut self, budget: Arc<EchartsRasterBudget>) {
+        self.echarts_state.set_budget(budget);
+    }
+
+    pub fn invalidate_echarts_cache(&mut self, cx: &mut Context<Self>) {
+        if !self.options.render_echarts_charts || self.parsed_markdown.echarts_charts.is_empty() {
+            return;
+        }
+
+        self.echarts_state.clear(cx);
+        let dark = !cx.theme().appearance.is_light();
+        let parsed_markdown = self.parsed_markdown.clone();
+        self.echarts_state.update(&parsed_markdown, dark, cx);
+        self.echarts_state.start_pending(cx);
         cx.notify();
     }
 
@@ -1014,7 +1079,7 @@ impl Markdown {
     }
 
     pub fn options(&self) -> MarkdownOptions {
-        self.options
+        self.options.clone()
     }
 
     pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
@@ -1083,6 +1148,21 @@ impl Markdown {
 
         self.active_root_block = active_root_block;
         cx.notify();
+    }
+
+    /// The directory that `external=` ECharts sources resolve against.
+    ///
+    /// The preview view follows the active document and reuses one `Markdown`
+    /// entity, so the directory changes without a new entity. A changed
+    /// directory re-parses; the entity's source is otherwise untouched.
+    pub fn set_echarts_source_dir(&mut self, directory: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.options.echarts_source_dir == directory {
+            return;
+        }
+        self.options.echarts_source_dir = directory;
+        if self.options.render_echarts_charts {
+            self.parse(cx);
+        }
     }
 
     pub fn reset(&mut self, source: SharedString, cx: &mut Context<Self>) {
@@ -1261,9 +1341,18 @@ impl Markdown {
         }
     }
 
-    /// Returns whether Markdown parsing or Mermaid rendering is in progress.
-    /// Unstarted deferred parsing does not count as pending.
+    /// Returns whether Markdown parsing, Mermaid rendering, or ECharts
+    /// rendering is in progress. Unstarted deferred parsing does not count as
+    /// pending.
     pub fn has_pending_render(&self) -> bool {
+        // Chart blocks reserve their canvas height as soon as they are parsed
+        // (`echarts_body` keeps that height in every paint state), so
+        // rasterizing a chart never moves the text below it. Counting it here
+        // would instead suspend a pending autoscroll for as long as the whole
+        // document takes to rasterize; on a deck-sized document that is close
+        // to a minute, and the reveal would then overwrite wherever the reader
+        // scrolled in the meantime. Mermaid stays because a diagram's height is
+        // only known after it renders.
         self.pending_parse.is_some() || self.mermaid_state.has_pending_render()
     }
 
@@ -1284,6 +1373,7 @@ impl Markdown {
             self.active_root_block = None;
             self.images_by_source_offset.clear();
             self.mermaid_state.clear(cx);
+            self.echarts_state.clear(cx);
             Self::notify_parsed(cx);
             return;
         }
@@ -1301,8 +1391,10 @@ impl Markdown {
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_html = self.options.parse_html;
         let should_render_mermaid_diagrams = self.options.render_mermaid_diagrams;
+        let should_render_echarts_charts = self.options.render_echarts_charts;
         let should_parse_heading_slugs = self.options.parse_heading_slugs;
         let should_parse_metadata_blocks = self.options.render_metadata_blocks;
+        let echarts_source_dir = self.options.echarts_source_dir.clone();
         let language_registry = self.language_registry.clone();
         let fallback = self.fallback_code_block_language.clone();
 
@@ -1318,6 +1410,7 @@ impl Markdown {
                         html_blocks: BTreeMap::default(),
                         metadata_blocks: BTreeMap::default(),
                         mermaid_diagrams: BTreeMap::default(),
+                        echarts_charts: BTreeMap::default(),
                         heading_slugs: HashMap::default(),
                         footnote_definitions: HashMap::default(),
                         link_definition_spans: Arc::default(),
@@ -1328,12 +1421,21 @@ impl Markdown {
                 );
             }
 
-            let parsed = parse_markdown_with_options(
-                &source,
-                should_parse_html,
-                should_parse_heading_slugs,
-                should_parse_metadata_blocks,
-            );
+            let parsed = if should_render_echarts_charts {
+                parse_markdown_with_echarts(
+                    &source,
+                    should_parse_html,
+                    should_parse_heading_slugs,
+                    should_parse_metadata_blocks,
+                )
+            } else {
+                parse_markdown_with_options(
+                    &source,
+                    should_parse_html,
+                    should_parse_heading_slugs,
+                    should_parse_metadata_blocks,
+                )
+            };
             let events = parsed.events;
             let language_names = parsed.language_names;
             let paths = parsed.language_paths;
@@ -1346,6 +1448,16 @@ impl Markdown {
             let has_untagged_code_block = parsed.has_untagged_code_block;
             let mermaid_diagrams = if should_render_mermaid_diagrams {
                 extract_mermaid_diagrams(&source, &events)
+            } else {
+                BTreeMap::default()
+            };
+            let echarts_charts = if should_render_echarts_charts {
+                extract_echarts_charts(
+                    &source,
+                    &events,
+                    &parsed.echarts_divs,
+                    echarts_source_dir.as_deref(),
+                )
             } else {
                 BTreeMap::default()
             };
@@ -1415,6 +1527,7 @@ impl Markdown {
                 html_blocks,
                 metadata_blocks,
                 mermaid_diagrams,
+                echarts_charts,
                 heading_slugs,
                 footnote_definitions,
                 link_definition_spans: Arc::from(link_definition_spans),
@@ -1453,6 +1566,14 @@ impl Markdown {
                 } else {
                     this.mermaid_state.clear(cx);
                     this.mermaid_views.clear();
+                }
+                if this.options.render_echarts_charts {
+                    let parsed_markdown = this.parsed_markdown.clone();
+                    let dark = !cx.theme().appearance.is_light();
+                    this.echarts_state.update(&parsed_markdown, dark, cx);
+                    this.echarts_state.start_pending(cx);
+                } else {
+                    this.echarts_state.clear(cx);
                 }
                 this.pending_parse.take();
                 if this.should_reparse {
@@ -1572,6 +1693,7 @@ pub struct ParsedMarkdown {
     pub(crate) html_blocks: BTreeMap<usize, html::html_parser::ParsedHtmlBlock>,
     pub(crate) metadata_blocks: BTreeMap<usize, ParsedMetadataBlock>,
     pub(crate) mermaid_diagrams: BTreeMap<usize, ParsedMarkdownMermaidDiagram>,
+    pub(crate) echarts_charts: BTreeMap<usize, ParsedEchartsChart>,
     pub heading_slugs: HashMap<SharedString, usize>,
     pub footnote_definitions: HashMap<SharedString, usize>,
     pub(crate) link_definition_spans: Arc<[Range<usize>]>,
@@ -1788,7 +1910,9 @@ fn compute_code_block_highlights(parsed: &ParsedMarkdown) -> CodeBlockHighlights
         let event_index = MarkdownEventIndex(event_index);
         match event {
             MarkdownEvent::Start(MarkdownTag::CodeBlock { kind, .. }) => {
-                if parsed.mermaid_diagrams.contains_key(&range.start) {
+                if parsed.mermaid_diagrams.contains_key(&range.start)
+                    || parsed.echarts_charts.contains_key(&range.start)
+                {
                     pending_block = None;
                     continue;
                 }
@@ -2837,7 +2961,15 @@ impl Element for MarkdownElement {
             }
         };
 
-        let (parsed_markdown, images, active_root_block, render_mermaid_diagrams, mermaid_state) = {
+        let (
+            parsed_markdown,
+            images,
+            active_root_block,
+            render_mermaid_diagrams,
+            mermaid_state,
+            render_echarts_charts,
+            echarts_state,
+        ) = {
             let markdown = self.markdown.read(cx);
             (
                 markdown.parsed_markdown.clone(),
@@ -2845,6 +2977,8 @@ impl Element for MarkdownElement {
                 markdown.active_root_block,
                 markdown.options.render_mermaid_diagrams,
                 markdown.mermaid_state.clone(),
+                markdown.options.render_echarts_charts,
+                markdown.echarts_state.clone(),
             )
         };
         let mut builder = MarkdownElementBuilder::new(
@@ -2866,6 +3000,7 @@ impl Element for MarkdownElement {
         let mut link_destination = None;
         let mut handled_html_block = false;
         let mut rendered_mermaid_block = false;
+        let mut rendered_echarts_block = false;
         let mut rendered_metadata_block = false;
         for (index, (range, event)) in parsed_markdown.events.iter().enumerate() {
             let event_index = MarkdownEventIndex(index);
@@ -2887,6 +3022,13 @@ impl Element for MarkdownElement {
             if rendered_mermaid_block {
                 if matches!(event, MarkdownEvent::End(MarkdownTagEnd::CodeBlock)) {
                     rendered_mermaid_block = false;
+                }
+                continue;
+            }
+
+            if rendered_echarts_block {
+                if matches!(event, MarkdownEvent::End(MarkdownTagEnd::CodeBlock)) {
+                    rendered_echarts_block = false;
                 }
                 continue;
             }
@@ -3037,6 +3179,25 @@ impl Element for MarkdownElement {
                                     );
                                 }
                                 rendered_mermaid_block = true;
+                                continue;
+                            }
+
+                            if render_echarts_charts
+                                && let Some(echarts_chart) =
+                                    parsed_markdown.echarts_charts.get(&range.start)
+                            {
+                                builder.push_sourced_element(
+                                    echarts_chart.content_range.clone(),
+                                    render_echarts_chart(
+                                        echarts_chart,
+                                        &echarts_state,
+                                        &self.style,
+                                        range.start,
+                                        window,
+                                        cx,
+                                    ),
+                                );
+                                rendered_echarts_block = true;
                                 continue;
                             }
 
@@ -6243,6 +6404,223 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_echarts_rendering_replaces_code_block_text(cx: &mut TestAppContext) {
+        let rendered = render_markdown_with_options(
+            "```echarts\n{\"series\":[]}\n```",
+            None,
+            MarkdownOptions {
+                render_echarts_charts: true,
+                ..Default::default()
+            },
+            cx,
+        );
+
+        let text = rendered
+            .lines
+            .iter()
+            .map(|line| line.layout.wrapped_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(!text.contains("\"series\""));
+    }
+
+    #[gpui::test]
+    fn test_echarts_div_renders_its_chart(cx: &mut TestAppContext) {
+        let rendered = render_markdown_with_options(
+            ":::: {.echarts}\n{\"series\":[]}\n::::",
+            None,
+            MarkdownOptions {
+                render_echarts_charts: true,
+                ..Default::default()
+            },
+            cx,
+        );
+
+        let text = rendered
+            .lines
+            .iter()
+            .map(|line| line.layout.wrapped_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            !text.contains("series"),
+            "the JSON body must not paint: {text}"
+        );
+        assert!(
+            !text.contains(":::"),
+            "the div fences must not paint: {text}"
+        );
+    }
+
+    #[gpui::test]
+    fn test_echarts_fences_beside_a_div_paint_only_their_charts(cx: &mut TestAppContext) {
+        // A spliced div must not reorder the document's events: a fence's `Text`
+        // event starts after its `Start`/`End` events, so re-sorting by range
+        // start paints the option document below the chart. The position of the
+        // fences relative to the div must not matter.
+        let fence = "```echarts 800x500\n{\"series\":[{\"type\":\"line\",\"data\":[1,2]}]}\n```\n";
+        let source = format!(
+            "# before\n\n{fence}\n:::: {{.echarts}}\n{{\"series\":[]}}\n::::\n\n# after\n\n{fence}"
+        );
+        let rendered = render_markdown_with_options(
+            &source,
+            None,
+            MarkdownOptions {
+                render_echarts_charts: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        let text = rendered
+            .lines
+            .iter()
+            .map(|line| line.layout.wrapped_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("series"),
+            "fences beside a spliced div must paint only their charts: {text}"
+        );
+        assert!(
+            !text.contains(":::"),
+            "the div fences must not paint: {text}"
+        );
+    }
+
+    #[gpui::test]
+    fn test_echarts_source_dir_follows_the_document(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let dir =
+            std::env::temp_dir().join(format!("echan-markdown-source-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let json = "{\"series\":[]}";
+        std::fs::write(dir.join("line.json"), json).expect("write option");
+
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                ":::: {.echarts external=\"./line.json\"}\n::::".into(),
+                None,
+                None,
+                MarkdownOptions {
+                    render_echarts_charts: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        markdown.read_with(cx, |markdown, _| {
+            let chart = markdown
+                .parsed_markdown()
+                .echarts_charts
+                .values()
+                .next()
+                .expect("one chart");
+            assert!(chart.error.is_some(), "no directory means no external file");
+        });
+
+        markdown.update(cx, |markdown, cx| {
+            markdown.set_echarts_source_dir(Some(dir.clone()), cx)
+        });
+        cx.run_until_parked();
+        markdown.read_with(cx, |markdown, _| {
+            let chart = markdown
+                .parsed_markdown()
+                .echarts_charts
+                .values()
+                .next()
+                .expect("one chart");
+            assert!(chart.error.is_none(), "{:?}", chart.error);
+            assert_eq!(chart.contents.json.as_ref(), json);
+        });
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn test_echarts_invalid_json_falls_back_to_source(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                "```echarts\nnot json\n```".into(),
+                None,
+                None,
+                MarkdownOptions {
+                    render_echarts_charts: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            assert_eq!(markdown.parsed_markdown().echarts_charts.len(), 1);
+            let cached: Vec<_> = markdown.echarts_state.cached_charts().collect();
+            assert_eq!(cached.len(), 1);
+            assert_eq!(
+                echarts::EchartsPaintState::of(Some(cached[0])),
+                echarts::EchartsPaintState::Source,
+                "a fatal render error must select the source fallback"
+            );
+            let failure = cached[0].failure().expect("the failure reason");
+            assert!(
+                failure.contains("not strict JSON"),
+                "the fallback must paint the reason: {failure}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_echarts_blocks_are_not_highlighted(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let echarts_language = Arc::new(
+            Language::new(
+                LanguageConfig {
+                    name: "echarts".into(),
+                    ..LanguageConfig::default()
+                },
+                Some(language::rust_lang().grammar().unwrap().ts_language.clone()),
+            )
+            .with_highlights_query("(identifier) @variable")
+            .unwrap(),
+        );
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        language_registry.add(echarts_language);
+
+        let source = "```echarts\n{\"series\":[]}\n```";
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                Some(language_registry),
+                None,
+                MarkdownOptions {
+                    render_echarts_charts: true,
+                    ..MarkdownOptions::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            let parsed = markdown.parsed_markdown();
+            assert_eq!(
+                parsed.echarts_charts.len(),
+                1,
+                "the block must be recognized as an echarts chart"
+            );
+            assert_eq!(
+                parsed.code_block_highlights.len(),
+                0,
+                "echarts blocks must not be highlighted"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_fallback_language_highlights_untagged_code_blocks(cx: &mut TestAppContext) {
         let language = language::rust_lang();
         language.set_theme(&rust_test_theme());
@@ -7664,7 +8042,7 @@ mod tests {
 
         for br in ["<br>", "<br/>", "<br />"] {
             let md = format!("first{br}second");
-            let rendered = render_markdown_with_options(&md, None, options, cx);
+            let rendered = render_markdown_with_options(&md, None, options.clone(), cx);
             let text: String = rendered
                 .lines
                 .iter()

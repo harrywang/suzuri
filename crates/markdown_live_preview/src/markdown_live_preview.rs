@@ -714,6 +714,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         note_font_family: None,
         code_font_family: None,
         image_cache,
+        echarts_budget: markdown::EchartsRasterBudget::new(),
         markers: None,
         applied_blocks: Vec::new(),
         markdown_blocks: HashMap::default(),
@@ -754,6 +755,10 @@ struct LivePreviewAddon {
     /// Cache backing every local image this editor renders, so a file changed
     /// on disk can be evicted from it. See `register_editor`.
     image_cache: Entity<RetainAllImageCache>,
+    /// Raster policy shared by every chart block this editor renders. The live
+    /// preview builds one `Markdown` per block; without a shared budget each
+    /// would admit its own rasters and use the single-chart scale.
+    echarts_budget: Arc<markdown::EchartsRasterBudget>,
     markers: Option<Arc<MarkerSet>>,
     applied_blocks: Vec<AppliedBlock>,
     markdown_blocks: HashMap<(usize, usize), (String, Entity<Markdown>, Subscription)>,
@@ -1906,6 +1911,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     };
     let markers = addon.markers.clone();
     let image_cache = addon.image_cache.clone();
+    let echarts_budget = addon.echarts_budget.clone();
     let callout_collapse = addon.callout_collapse.clone();
     let applied_blocks = std::mem::take(&mut addon.applied_blocks);
     let mut markdown_blocks = std::mem::take(&mut addon.markdown_blocks);
@@ -2204,6 +2210,15 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
             },
         );
     }
+    // Every chart block in this editor shares one raster scale and one
+    // concurrency limit. Measuring each block as its own document would apply
+    // the single-chart scale to every block and let each block that reaches the
+    // viewport start its own pair of rasters.
+    let chart_css_pixels: f64 = desired_blocks
+        .values()
+        .filter_map(|desired| echarts_fence_css_pixels(&desired.source))
+        .sum();
+    echarts_budget.set_total_css_pixels(chart_css_pixels);
     let mut block_autoscroll = None;
 
     let mounted_block_ids = applied_blocks
@@ -2248,13 +2263,21 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         .read(cx)
         .as_singleton()
         .and_then(|buffer| buffer.read(cx).language_registry());
-    for DesiredBlock {
-        marker,
-        source,
-        below,
-        collapsed,
-        embed,
-    } in desired_blocks.into_values()
+    // Blocks are kept in a map keyed by range; create them in document order so
+    // chart rasters queue in reading order and the first charts a reader
+    // reaches are the first to finish.
+    let mut ordered_blocks: Vec<_> = desired_blocks.into_iter().collect();
+    ordered_blocks.sort_by_key(|((start, _), _)| *start);
+    for (
+        _,
+        DesiredBlock {
+            marker,
+            source,
+            below,
+            collapsed,
+            embed,
+        },
+    ) in ordered_blocks
     {
         let render = match &marker.kind {
             BlockRenderKind::Heading { .. } => {
@@ -2278,10 +2301,15 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                             markdown::MarkdownOptions {
                                 parse_html: true,
                                 render_mermaid_diagrams: true,
+                                render_echarts_charts: true,
+                                echarts_source_dir: base_directory.clone(),
                                 ..Default::default()
                             },
                             cx,
                         )
+                    });
+                    markdown.update(cx, |markdown, _| {
+                        markdown.set_echarts_raster_budget(echarts_budget.clone());
                     });
                     let subscription = cx.observe(&markdown, |editor, _, cx| {
                         apply_decorations(editor, cx);
@@ -2388,6 +2416,8 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                         markdown::MarkdownOptions {
                             parse_html: true,
                             render_mermaid_diagrams: true,
+                            render_echarts_charts: true,
+                            echarts_source_dir: base_directory.clone(),
                             ..Default::default()
                         },
                         cx,
@@ -2432,6 +2462,8 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                             markdown::MarkdownOptions {
                                 parse_html: true,
                                 render_mermaid_diagrams: true,
+                                render_echarts_charts: true,
+                                echarts_source_dir: base_directory.clone(),
                                 ..Default::default()
                             },
                             cx,
@@ -2480,6 +2512,8 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                             markdown::MarkdownOptions {
                                 parse_html: true,
                                 render_mermaid_diagrams: true,
+                                render_echarts_charts: true,
+                                echarts_source_dir: base_directory.clone(),
                                 ..Default::default()
                             },
                             cx,
@@ -8771,6 +8805,41 @@ fn block_markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
 
 // --- Marker extraction ---
 
+/// Rows to reserve for an `echarts` fence, derived from the canvas height the
+/// fence requests. The rendered block is a fixed-size chart, so estimating it
+/// from the source rows (a large JSON document can be hundreds of lines) makes
+/// the block shrink on first paint and forces a cascade of block resizes.
+///
+/// `fence_line` is the opening fence as tree-sitter reports it, backticks and
+/// all; only the info string after the fence marker reaches the grammar. The
+/// row count includes the code block's padding and border, matching the height
+/// the editor measures for the rendered element.
+fn echarts_fence_rows(fence_line: &str, line_height: f32) -> Option<u32> {
+    let info = fence_line.trim().trim_start_matches(['`', '~']).trim();
+    let spec = echan_suzuri::parse_fence_info(info)?;
+    Some(markdown::code_block_rows_for_height(
+        spec.height,
+        line_height,
+    ))
+}
+
+/// CSS area of the canvas an `echarts` fence requests; `None` for any other
+/// block. Summed over the document to size one shared raster budget.
+fn echarts_fence_css_pixels(source: &str) -> Option<f64> {
+    let first_line = source.lines().next()?;
+    let trimmed = first_line.trim_start();
+    if let Some(info) = trimmed
+        .strip_prefix("```")
+        .or_else(|| trimmed.strip_prefix("~~~"))
+    {
+        let spec = echan_suzuri::parse_fence_info(info.trim())?;
+        return Some(f64::from(spec.width) * f64::from(spec.height));
+    }
+    let scan = echan_suzuri::scan_echarts_divs(source);
+    let block = scan.blocks.first()?;
+    Some(f64::from(block.spec.width) * f64::from(block.spec.height))
+}
+
 fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
     let multibuffer = editor.buffer().read(cx);
     let buffer = multibuffer.as_singleton()?;
@@ -8795,9 +8864,17 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
     let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
     let text = buffer_snapshot.text();
 
+    let base_line_height = {
+        let theme = theme_settings::ThemeSettings::get_global(cx);
+        let line_height: f32 = (theme.buffer_font_size(cx) * theme.line_height()).into();
+        // GPUI rounds the text style's line height to whole pixels before the
+        // editor measures blocks against it.
+        line_height.round().max(1.0)
+    };
     let mut extraction = Extraction {
         text: &text,
         snapshot: &multibuffer_snapshot,
+        line_height: base_line_height,
         prose_regions: Vec::new(),
         code_spans: Vec::new(),
         heading_regions: Vec::new(),
@@ -8853,8 +8930,12 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
     extraction.scan_footnotes();
     extraction.scan_highlights();
     extraction.scan_tags();
-    // Pandoc syntax that plain notes never meant: a `:::` or `{#id}` in a
-    // `.md` note stays text, as it always has.
+    // `::: {.echarts}` divs render as chart blocks in any Markdown document:
+    // the deck corpus is `.md`. They are scanned before the Quarto callouts so
+    // the outermost region wins when a chart sits inside a callout.
+    extraction.scan_echarts_divs();
+    // Pandoc syntax that plain notes never meant: a `{#id}` in a `.md` note
+    // stays text, as it always has.
     if extraction.quarto {
         extraction.scan_quarto_callouts();
         extraction.scan_quarto_attributes();
@@ -8931,6 +9012,9 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
 struct Extraction<'a> {
     text: &'a str,
     snapshot: &'a MultiBufferSnapshot,
+    /// Editor line height, used to turn a rendered canvas height into the
+    /// line count the block layout expects.
+    line_height: f32,
     /// Prose regions (the block grammar's `inline` nodes), and the code spans
     /// and `\(...\)`/`\[...\]` formulas within them, used to scan for
     /// wikilinks and the like only where they can occur.
@@ -9481,10 +9565,17 @@ impl Extraction<'_> {
                 }
                 "fenced_code_block" => {
                     let (start_row, end_row) = self.node_rows(node);
+                    let info = self
+                        .text
+                        .get(node.byte_range())
+                        .and_then(|text| text.lines().next());
+                    let height_estimate = info
+                        .and_then(|info| echarts_fence_rows(info, self.line_height))
+                        .unwrap_or(end_row - start_row + 2);
                     self.push_block_rows(
                         start_row,
                         end_row,
-                        end_row - start_row + 2,
+                        height_estimate,
                         BlockRenderKind::Markdown,
                     );
                 }
@@ -10226,6 +10317,35 @@ impl Extraction<'_> {
     /// the fences as paragraph text, so the callout's block claims their
     /// rows itself; as the outermost block it absorbs whatever the grammar
     /// found inside, the way an Obsidian callout absorbs its quote.
+    /// One block per `::: {.echarts}` div, covering the fences and the body.
+    ///
+    /// Tree-sitter does not know fenced divs, so the paragraph nodes inside a
+    /// chart would otherwise paint as prose. The block slice is handed to the
+    /// `markdown` crate, whose parser splices the div into a synthetic
+    /// `echarts` fence, which the chart path already renders.
+    fn scan_echarts_divs(&mut self) {
+        let scan = echan_suzuri::scan_echarts_divs(self.text);
+        for div in scan.blocks {
+            let start_row = self
+                .snapshot
+                .offset_to_point(MultiBufferOffset(div.range.start))
+                .row;
+            let end_offset = MultiBufferOffset(div.range.end.saturating_sub(1));
+            let end_row = self.snapshot.offset_to_point(end_offset).row;
+            if end_row < start_row {
+                continue;
+            }
+            let height_estimate =
+                markdown::code_block_rows_for_height(div.spec.height, self.line_height);
+            self.push_block_rows(
+                start_row,
+                end_row,
+                height_estimate,
+                BlockRenderKind::Markdown,
+            );
+        }
+    }
+
     fn scan_quarto_callouts(&mut self) {
         let source = self.text;
         let lines: Vec<&str> = source.split('\n').collect();

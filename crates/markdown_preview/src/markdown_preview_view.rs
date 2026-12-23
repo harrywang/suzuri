@@ -402,6 +402,7 @@ impl MarkdownPreviewView {
                         render_mermaid_diagrams: true,
                         parse_heading_slugs: true,
                         render_metadata_blocks: true,
+                        render_echarts_charts: true,
                         ..Default::default()
                     },
                     cx,
@@ -423,6 +424,11 @@ impl MarkdownPreviewView {
                             cx.notify();
                         }
                         this.markdown_parse_pending = is_parsing;
+                        // Diagrams and charts finish rasterizing after the source
+                        // frame is already on screen; without a repaint the pane
+                        // would keep showing their source until something else
+                        // invalidates it.
+                        cx.notify();
                     },
                 ),
                 markdown,
@@ -582,6 +588,10 @@ impl MarkdownPreviewView {
                         this.source_revision += 1;
                         this.base_directory =
                             Self::get_folder_for_active_editor(editor.read(cx), cx);
+                        let echarts_source_dir = this.base_directory.clone();
+                        this.markdown.update(cx, |markdown, cx| {
+                            markdown.set_echarts_source_dir(echarts_source_dir, cx)
+                        });
                         this.update_markdown_from_active_editor(false, false, window, cx);
                         cx.emit(MarkdownPreviewEvent::SourceFileHandleChanged);
                     }
@@ -605,6 +615,10 @@ impl MarkdownPreviewView {
 
         self.base_directory = Self::get_folder_for_active_editor(editor.read(cx), cx);
         self.source_revision += 1;
+        let echarts_source_dir = self.base_directory.clone();
+        self.markdown.update(cx, |markdown, cx| {
+            markdown.set_echarts_source_dir(echarts_source_dir, cx)
+        });
         self.hovered_url = None;
         self.active_editor = Some(EditorState {
             editor,

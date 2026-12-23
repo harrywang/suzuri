@@ -8622,6 +8622,35 @@ async fn test_open_diagram_button_only_on_mermaid_blocks(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_echarts_div_renders_as_a_block(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {r#"
+        ˇbefore
+
+        ::: {.echarts width=640 height=400}
+        {"xAxis":{"type":"category","data":["a","b"]},"yAxis":{"type":"value"},"series":[{"type":"line","data":[1,2]}]}
+        :::
+
+        after
+    "#});
+    settle_mermaid(&mut cx);
+
+    assert!(
+        cx.cx.debug_bounds("mdlp-prose-block").is_some(),
+        "an echarts div should render as a block"
+    );
+    let text = cx.display_text();
+    assert!(
+        !text.contains(":::"),
+        "the div fences must be concealed: {text}"
+    );
+    assert!(
+        !text.contains("\"series\""),
+        "the JSON body must be concealed: {text}"
+    );
+}
+
+#[gpui::test]
 async fn test_open_diagram_click_keeps_the_block_rendered(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
     cx.set_state(WIDE_MERMAID_NOTE);
@@ -9026,4 +9055,49 @@ fn test_inline_code_is_drawn_and_wrapped_in_the_code_font() {
         });
     });
     cx.quit();
+}
+
+#[test]
+fn echarts_fences_reserve_canvas_rows() {
+    // 500px canvas + 18px block padding/border, over a 24px line: 22 rows.
+    assert_eq!(super::echarts_fence_rows("```echarts", 24.0), Some(22));
+    assert_eq!(
+        super::echarts_fence_rows("```echarts 640x400", 24.0),
+        Some(18)
+    );
+    assert_eq!(super::echarts_fence_rows("~~~echarts", 24.0), Some(22));
+    assert_eq!(super::echarts_fence_rows("```mermaid", 24.0), None);
+    assert_eq!(
+        super::echarts_fence_rows("```echarts 10000x10000", 24.0),
+        Some(22)
+    );
+}
+
+#[test]
+fn chart_fences_report_their_canvas_area() {
+    // The live preview sums these areas into one document-wide raster scale, so
+    // a deck-sized note renders below the single-chart 2x instead of at 2x per
+    // block.
+    assert_eq!(
+        super::echarts_fence_css_pixels("```echarts\n{\"series\":[]}\n```"),
+        Some(800.0 * 500.0)
+    );
+    assert_eq!(
+        super::echarts_fence_css_pixels("```echarts 640x400\n{}"),
+        Some(640.0 * 400.0)
+    );
+    assert_eq!(
+        super::echarts_fence_css_pixels("  ~~~ECharts\n{}"),
+        Some(800.0 * 500.0)
+    );
+    assert_eq!(
+        super::echarts_fence_css_pixels("```mermaid\ngraph TD;A-->B\n```"),
+        None
+    );
+    assert_eq!(super::echarts_fence_css_pixels("```json\n{}\n```"), None);
+    assert_eq!(
+        super::echarts_fence_css_pixels("echarts is a charting library"),
+        None
+    );
+    assert_eq!(super::echarts_fence_css_pixels(""), None);
 }
