@@ -1,0 +1,15 @@
+[package]
+name = "echarts_gpui_probe"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+echan-core = { path = "../../vendor/echan/crates/echan-core" }
+echan-gpu = { path = "../../vendor/echan/crates/echan-gpu", features = ["suzuri-gpui"] }
+echan-model = { path = "../../vendor/echan/crates/echan-model" }
+gpui.workspace = true
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
+[lints]
+workspace = true

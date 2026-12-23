@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor/echan"]
 resolver = "2"
 members = [
     "crates/acp_thread",
@@ -56,6 +57,7 @@ members = [
     "crates/dev_container",
     "crates/diagnostics",
     "crates/docs_preprocessor",
+    "crates/echarts_gpui_probe",
     "crates/edit_prediction",
     "crates/edit_prediction_cli",
     "crates/edit_prediction_context",
@@ -346,6 +348,7 @@ edit_prediction_context = { path = "crates/edit_prediction_context" }
 edit_prediction_metrics = { path = "crates/edit_prediction_metrics", features = ["tree-sitter"] }
 edit_prediction_types = { path = "crates/edit_prediction_types" }
 edit_prediction_ui = { path = "crates/edit_prediction_ui" }
+echan-suzuri = { path = "vendor/echan/platforms/suzuri" }
 editor = { path = "crates/editor" }
 encoding_selector = { path = "crates/encoding_selector" }
 env_var = { path = "crates/env_var" }

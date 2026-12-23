@@ -1,0 +1,17 @@
+[package]
+name = "echan-core"
+description = "Strict JSON ingestion, JSON-path validation, formatter grammar, and admission for echan."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+echan-model = { workspace = true }
+serde_json = { workspace = true }
+
+# This package does not inherit workspace lints: echan defines none, and a
+# path dependency built inside a host workspace should not pick up its policy.
+[lints]

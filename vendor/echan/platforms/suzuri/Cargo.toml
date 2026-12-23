@@ -1,0 +1,17 @@
+[package]
+name = "echan-suzuri"
+description = "Suzuri adapter for the echan ECharts renderer."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+echan = { workspace = true }
+echan-source = { workspace = true }
+
+# This package does not inherit workspace lints: echan defines none, and a
+# path dependency built inside a host workspace should not pick up its policy.
+[lints]

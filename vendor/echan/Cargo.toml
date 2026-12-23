@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/echan-model",
+    "crates/echan-core",
+    "crates/echan-render",
+    "crates/echan-gpu",
+    "crates/echan-source",
+    "crates/echan",
+    "crates/echan-cli",
+    "crates/xtask",
+    "platforms/suzuri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["RAYA Christian <rayachristian@noreply.codeberg.org>"]
+license = "MIT"
+repository = "https://codeberg.org/rayachristian/echan"
+rust-version = "1.95"
+
+[workspace.dependencies]
+echan-model = { path = "crates/echan-model", version = "0.1.0" }
+echan-core = { path = "crates/echan-core", version = "0.1.0" }
+echan-render = { path = "crates/echan-render", version = "0.1.0" }
+echan-source = { path = "crates/echan-source", version = "0.1.0" }
+echan = { path = "crates/echan", version = "0.1.0" }
+
+clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+resvg = "0.50"
+usvg = "0.50"
+tiny-skia = "0.12"
+jpeg-encoder = "0.7"
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["image"] }
+lyon_tessellation = "1"
+rustybuzz = "0.20"
+svgtypes = "0.16"
+
+# `gpui 0.2.2` pulls `xattr 0.2.3`, which does not compile with `libc 0.2.191`
+# on Linux. See `vendor/xattr/PATCH.md`.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+
+[profile.release]
+lto = "thin"

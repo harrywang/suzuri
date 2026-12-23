@@ -44,6 +44,8 @@ pub(crate) struct ParsedMarkdownData {
     /// consumed by the parser and never appear in any event range.
     pub link_definition_spans: Vec<Range<usize>>,
     pub has_untagged_code_block: bool,
+    /// `::: {.echarts}` divs spliced into synthetic code blocks, in document order.
+    pub echarts_divs: Vec<echan_suzuri::ChartBlock>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -278,6 +280,39 @@ pub(crate) fn parse_markdown_with_options(
     parse_html: bool,
     parse_heading_slugs: bool,
     parse_metadata_blocks: bool,
+) -> ParsedMarkdownData {
+    parse_markdown_with_options_and_echarts(
+        text,
+        parse_html,
+        parse_heading_slugs,
+        parse_metadata_blocks,
+        false,
+    )
+}
+
+/// Like [`parse_markdown_with_options`], and also splices `::: {.echarts}` divs
+/// into synthetic fenced code blocks so the chart path can consume them.
+pub(crate) fn parse_markdown_with_echarts(
+    text: &str,
+    parse_html: bool,
+    parse_heading_slugs: bool,
+    parse_metadata_blocks: bool,
+) -> ParsedMarkdownData {
+    parse_markdown_with_options_and_echarts(
+        text,
+        parse_html,
+        parse_heading_slugs,
+        parse_metadata_blocks,
+        true,
+    )
+}
+
+fn parse_markdown_with_options_and_echarts(
+    text: &str,
+    parse_html: bool,
+    parse_heading_slugs: bool,
+    parse_metadata_blocks: bool,
+    splice_echarts: bool,
 ) -> ParsedMarkdownData {
     let mut state = ParseState::default();
     let mut language_names = HashSet::default();
@@ -732,6 +767,12 @@ pub(crate) fn parse_markdown_with_options(
         }
     }
 
+    let mut echarts_divs = Vec::new();
+    if splice_echarts {
+        echarts_divs = splice_echarts_divs(text, &mut state.events);
+        state.root_block_starts = rebuild_root_block_starts(&mut state.events);
+    }
+
     let heading_slugs = if parse_heading_slugs {
         build_heading_slugs(text, &state.events)
     } else {
@@ -750,7 +791,87 @@ pub(crate) fn parse_markdown_with_options(
         footnote_definitions,
         link_definition_spans,
         has_untagged_code_block,
+        echarts_divs,
     }
+}
+
+/// Replaces every `::: {.echarts}` div's events with one root-level synthetic
+/// fenced `echarts` code block and returns the divs in document order.
+///
+/// Pulldown does not know fenced divs, so the div text would otherwise become
+/// paragraphs (including the JSON body). Dropping every overlapping event keeps
+/// the div from painting as prose; the synthetic block then flows through the
+/// normal ECharts fence path. `RootEnd` indexes are placeholders, fixed by
+/// [`rebuild_root_block_starts`].
+fn splice_echarts_divs(
+    source: &str,
+    events: &mut Vec<(Range<usize>, MarkdownEvent)>,
+) -> Vec<echan_suzuri::ChartBlock> {
+    let divs = echan_suzuri::scan_echarts_divs(source).blocks;
+    if divs.is_empty() {
+        return divs;
+    }
+
+    events.retain(|(range, _)| {
+        !divs
+            .iter()
+            .any(|div| range.start < div.range.end && range.end > div.range.start)
+    });
+
+    for div in &divs {
+        let line_count = source[div.content_range.clone()]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        let metadata = CodeBlockMetadata {
+            content_range: div.content_range.clone(),
+            line_count,
+            is_fenced_closed: true,
+        };
+        // Insert in document order instead of appending and re-sorting: a fence's
+        // `Text` events carry the content range and therefore start *after* its
+        // `Start`/`End`/`RootEnd` events, which all carry the whole block range.
+        // Sorting by range start would move the text behind `End(CodeBlock)` and
+        // paint the option document below the rendered chart.
+        let position = events.partition_point(|(range, _)| range.start < div.range.start);
+        events.splice(
+            position..position,
+            [
+                (div.range.clone(), MarkdownEvent::RootStart),
+                (
+                    div.range.clone(),
+                    MarkdownEvent::Start(MarkdownTag::CodeBlock {
+                        kind: CodeBlockKind::FencedLang("echarts".into()),
+                        metadata,
+                    }),
+                ),
+                (
+                    div.range.clone(),
+                    MarkdownEvent::End(MarkdownTagEnd::CodeBlock),
+                ),
+                (div.range.clone(), MarkdownEvent::RootEnd(usize::MAX)),
+            ],
+        );
+    }
+
+    divs
+}
+
+/// Rebuilds root-block starts after splicing and renumbers `RootEnd` events.
+fn rebuild_root_block_starts(events: &mut [(Range<usize>, MarkdownEvent)]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    for (range, event) in events {
+        match event {
+            MarkdownEvent::RootStart => starts.push(range.start),
+            MarkdownEvent::RootEnd(index) => {
+                if let Some(last) = starts.len().checked_sub(1) {
+                    *index = last;
+                }
+            }
+            _ => {}
+        }
+    }
+    starts
 }
 
 fn build_footnote_definitions(

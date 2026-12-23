@@ -1,0 +1,31 @@
+[package]
+name = "echan-gpu"
+description = "GPUI painter and EChartsView for echan."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Compile against Suzuri's GPUI path crate instead of crates.io `gpui 0.2.2`.
+# The fork's `Path`, stroke options, and shaped-line paint call differ; GPUI
+# itself is never modified. See `src/compat.rs`.
+suzuri-gpui = []
+
+[dependencies]
+echan-model = { workspace = true }
+echan-render = { workspace = true }
+gpui = { workspace = true }
+lyon_tessellation = { workspace = true }
+rustybuzz = { workspace = true }
+svgtypes = { workspace = true }
+
+[dev-dependencies]
+echan-core = { workspace = true }
+
+# This package does not inherit workspace lints: echan defines none, and a
+# path dependency built inside a host workspace should not pick up its policy.
+[lints]
