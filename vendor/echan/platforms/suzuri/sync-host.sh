@@ -39,6 +39,8 @@ printf 'vendor       %s\n' "$vendor"
 rm -rf "$vendor"
 mkdir -p "$vendor/crates" "$vendor/platforms" "$vendor/vendor"
 cp -a "$echan_root/Cargo.toml" "$vendor/Cargo.toml"
+# Keep the MIT license notice alongside the vendored sources.
+cp -a "$echan_root/LICENSE-MIT" "$vendor/LICENSE-MIT"
 cp -a "$echan_root/crates/." "$vendor/crates/"
 cp -a "$echan_root/platforms/suzuri" "$vendor/platforms/suzuri"
 # `include_bytes!` pulls the deterministic fonts from `assets/fonts`.

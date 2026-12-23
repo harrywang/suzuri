@@ -985,9 +985,6 @@ debug = "full"
 debug = "full"
 
 [profile.dev.package]
-# Local workaround for a 16 GB build host: the `zed` crate alone needs more
-# debug-info memory than the machine has once the desktop is running.
-zed = { debug = 0 }
 # proc-macros start
 gpui-macros = { opt-level = 3 }
 gpui_derive_refineable = { opt-level = 3 }

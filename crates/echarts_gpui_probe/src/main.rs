@@ -4,9 +4,9 @@
 //! cargo run -p echarts_gpui_probe -- /path/to/option.json
 //! ```
 //!
-//! The probe exists only in the Suzuri working copy. It proves that the same
-//! `echan-gpu` source builds against both crates.io `gpui 0.2.2` and Suzuri's
-//! path crate, without changing GPUI itself.
+//! The probe proves that the same `echan-gpu` source builds against both
+//! crates.io `gpui 0.2.2` and Suzuri's path crate, without changing GPUI
+//! itself.
 
 use std::borrow::Cow;
 use std::fs;
