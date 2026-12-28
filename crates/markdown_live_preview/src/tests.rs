@@ -3972,6 +3972,232 @@ fn active_cell_editor(cx: &mut EditorTestContext) -> Entity<Editor> {
     })
 }
 
+/// A note with one 40-row table and enough text after it to scroll past it.
+async fn long_table_context(cx: &mut TestAppContext) -> EditorTestContext {
+    let mut cx = markdown_test_context(cx).await;
+    let rows = (0..40)
+        .map(|row| format!("| a{row} | b{row} |\n"))
+        .collect::<String>();
+    let trailing = "more text\n\n".repeat(100);
+    cx.set_state(&format!(
+        "ˇplain line\n\n| Left | Right |\n| --- | --- |\n{rows}\n{trailing}"
+    ));
+    cx.executor().run_until_parked();
+    cx
+}
+
+fn scroll_to_y(cx: &mut EditorTestContext, y: f64) {
+    cx.update_editor(|editor, window, cx| {
+        editor.set_scroll_position(gpui::point(0., y), window, cx);
+        cx.notify();
+    });
+    cx.executor().run_until_parked();
+}
+
+fn cell_bounds(cx: &mut EditorTestContext, selector: &'static str) -> gpui::Bounds<Pixels> {
+    cx.cx.debug_bounds(selector).expect("cell rendered")
+}
+
+fn editor_top(cx: &mut EditorTestContext) -> Pixels {
+    cx.update_editor(|editor, _, _| editor.last_bounds().expect("editor drawn").top())
+}
+
+/// A row that the pinned header covers at least partly, and that row's cell.
+fn covered_cell(cx: &mut EditorTestContext) -> (usize, gpui::Bounds<Pixels>) {
+    let header = cell_bounds(cx, "mdlp-cell-h-0");
+    (0..40)
+        .map(|row| (row, cell_bounds(cx, format!("mdlp-cell-{row}-0").leak())))
+        .find(|(_, cell)| cell.bottom() > header.top() + px(1.))
+        .expect("a row is under the header")
+}
+
+#[gpui::test]
+async fn test_table_header_stays_visible_while_its_table_scrolls(cx: &mut TestAppContext) {
+    let mut cx = long_table_context(cx).await;
+    let top = editor_top(&mut cx);
+    let natural = cell_bounds(&mut cx, "mdlp-cell-h-0");
+    let first_row = cell_bounds(&mut cx, "mdlp-cell-0-0");
+    assert!(natural.top() > top, "the header starts in its own place");
+    assert_eq!(natural.bottom(), first_row.top());
+
+    scroll_to_y(&mut cx, 20.);
+    let pinned = cell_bounds(&mut cx, "mdlp-cell-h-0");
+    assert!(cell_bounds(&mut cx, "mdlp-cell-0-0").bottom() < top);
+    assert_eq!(pinned.top(), top);
+    assert_eq!(pinned.size, natural.size);
+    assert_eq!(pinned.left(), natural.left());
+
+    // Near the table's end the header leaves with the last row.
+    let last_row = cell_bounds(&mut cx, "mdlp-cell-39-0");
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    let to_table_end = f64::from((last_row.bottom() - top) / line_height);
+    scroll_to_y(&mut cx, 20. + to_table_end - 0.5);
+    let leaving = cell_bounds(&mut cx, "mdlp-cell-h-0");
+    assert_eq!(
+        leaving.bottom(),
+        cell_bounds(&mut cx, "mdlp-cell-39-0").bottom()
+    );
+    assert!(leaving.top() < top);
+
+    scroll_to_y(&mut cx, 0.);
+    assert_eq!(cell_bounds(&mut cx, "mdlp-cell-h-0"), natural);
+}
+
+#[gpui::test]
+async fn test_pinned_table_header_takes_presses_from_the_row_under_it(cx: &mut TestAppContext) {
+    let mut cx = long_table_context(cx).await;
+    scroll_to_y(&mut cx, 20.);
+    let header = cell_bounds(&mut cx, "mdlp-cell-h-0");
+    let (_, covered) = covered_cell(&mut cx);
+    let press = gpui::point(header.center().x, header.top().max(covered.top()) + px(3.));
+    assert!(header.contains(&press) && covered.contains(&press));
+
+    cx.cx
+        .simulate_mouse_down(press, gpui::MouseButton::Left, Modifiers::none());
+    cx.cx
+        .simulate_mouse_up(press, gpui::MouseButton::Left, Modifiers::none());
+    cx.executor().run_until_parked();
+
+    let cell_editor = active_cell_editor(&mut cx);
+    let text = cx.update(|_, cx| cell_editor.read(cx).text(cx));
+    assert_eq!(text, "Left");
+    assert_eq!(
+        cell_bounds(&mut cx, "mdlp-cell-h-0").top(),
+        header.top(),
+        "the header stays pinned while it is edited"
+    );
+}
+
+#[gpui::test]
+async fn test_row_dropped_on_the_pinned_table_header_becomes_the_first(cx: &mut TestAppContext) {
+    let mut cx = long_table_context(cx).await;
+    scroll_to_y(&mut cx, 20.);
+    let header = cell_bounds(&mut cx, "mdlp-cell-h-0");
+    let (covered_row, _) = covered_cell(&mut cx);
+    let dragged_row = covered_row + 4;
+    let handle = cell_bounds(&mut cx, format!("mdlp-row-handle-{dragged_row}").leak()).center();
+
+    cx.cx
+        .simulate_mouse_down(handle, gpui::MouseButton::Left, Modifiers::none());
+    for position in [handle + gpui::point(px(5.), px(-5.)), header.center()] {
+        cx.cx
+            .simulate_mouse_move(position, gpui::MouseButton::Left, Modifiers::none());
+        cx.executor().run_until_parked();
+    }
+    cx.cx
+        .simulate_mouse_up(header.center(), gpui::MouseButton::Left, Modifiers::none());
+    cx.executor().run_until_parked();
+
+    let text = cx.update_editor(|editor, _, cx| editor.text(cx));
+    assert_eq!(
+        text.lines().nth(4),
+        Some(format!("| a{dragged_row} | b{dragged_row} |").as_str())
+    );
+}
+
+#[gpui::test]
+async fn test_table_header_unpins_rather_than_cover_the_edited_row(cx: &mut TestAppContext) {
+    let mut cx = long_table_context(cx).await;
+    scroll_to_y(&mut cx, 20.);
+    let top = editor_top(&mut cx);
+    let header = cell_bounds(&mut cx, "mdlp-cell-h-0");
+    let (covered_row, _) = covered_cell(&mut cx);
+
+    let below: &'static str = format!("mdlp-cell-{}-0", covered_row + 4).leak();
+    let press = cell_bounds(&mut cx, below).center();
+    cx.cx
+        .simulate_mouse_down(press, gpui::MouseButton::Left, Modifiers::none());
+    cx.cx
+        .simulate_mouse_up(press, gpui::MouseButton::Left, Modifiers::none());
+    cx.executor().run_until_parked();
+    active_cell_editor(&mut cx);
+    assert_eq!(cell_bounds(&mut cx, "mdlp-cell-h-0"), header);
+
+    // Scroll the edited row up to where the header was.
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    let distance = f64::from((cell_bounds(&mut cx, below).top() - top) / line_height);
+    scroll_to_y(&mut cx, 20. + distance);
+    assert!(
+        cell_bounds(&mut cx, "mdlp-cell-h-0").bottom() <= top,
+        "the header is back in its own place, above the viewport"
+    );
+}
+
+// Pins a borrowed behavior: the editor masks blocks behind its sticky scroll
+// lines while painting, which is how the table header learns to sit below them.
+#[gpui::test]
+async fn test_table_header_pins_below_sticky_scroll_lines(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.update(|_, cx| {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.editor.sticky_scroll = Some(settings::StickyScrollContent {
+                    enabled: Some(true),
+                });
+            });
+        });
+    });
+    let rows = "| a | b |\n".repeat(40);
+    let trailing = "more text\n\n".repeat(100);
+    cx.set_state(&format!(
+        "ˇ# Heading\n\n| Left | Right |\n| --- | --- |\n{rows}\n{trailing}"
+    ));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.executor().run_until_parked();
+
+    scroll_to_y(&mut cx, 20.);
+    // The header learns how much is covered from the frame before.
+    cx.update_editor(|_, _, cx| cx.notify());
+    cx.executor().run_until_parked();
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    let top = editor_top(&mut cx);
+    assert_eq!(
+        cell_bounds(&mut cx, "mdlp-cell-h-0").top(),
+        top + line_height
+    );
+}
+
+#[test]
+fn test_pinned_header_shift() {
+    let bounds = |top: f32, height: f32| {
+        gpui::Bounds::new(
+            gpui::point(px(0.), px(top)),
+            gpui::size(px(100.), px(height)),
+        )
+    };
+    let shift = |header_top: f32, header_height: f32, edited| {
+        pinned_header_shift(
+            bounds(header_top, header_height),
+            px(header_top + 1000.),
+            px(50.),
+            px(400.),
+            edited,
+        )
+    };
+    assert_eq!(shift(80., 30., None), px(0.), "still below the top");
+    assert_eq!(shift(-100., 30., None), px(150.));
+    assert_eq!(shift(-940., 30., None), px(970.), "stops at the last row");
+    assert_eq!(shift(-100., 201., None), px(0.), "too tall for the pane");
+    assert_eq!(shift(-100., 30., Some(bounds(60., 30.))), px(0.));
+    assert_eq!(shift(-100., 30., Some(bounds(80., 30.))), px(150.));
+}
+
 #[gpui::test]
 async fn test_table_cell_grows_while_it_is_edited(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
