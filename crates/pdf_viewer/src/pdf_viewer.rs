@@ -1394,6 +1394,7 @@ impl Item for PdfViewer {
         Label::new(self.tab_content_text(params.detail.unwrap_or_default(), cx))
             .single_line()
             .color(params.text_color())
+            .when(params.preview, |this| this.italic())
             .into_any_element()
     }
 
