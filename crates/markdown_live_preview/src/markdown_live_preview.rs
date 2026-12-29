@@ -2688,7 +2688,16 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                         quarto_callout_body(&source, *title_from_heading)
                     }
                 };
-                let body_source = wikilink_link_text(&body_source).into_owned();
+                let body_source = callout_markdown(&body_source);
+                let title_text = SharedString::from(title.clone());
+                let title = cx.new(|cx| {
+                    Markdown::new(
+                        SharedString::from(callout_markdown(&inline_only_markdown(title))),
+                        language_registry.clone(),
+                        None,
+                        cx,
+                    )
+                });
                 let body = (!collapsed && !body_source.trim().is_empty()).then(|| {
                     cx.new(|cx| {
                         Markdown::new_with_options(
@@ -2706,7 +2715,8 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                 });
                 render_callout_block(
                     *kind,
-                    SharedString::from(title.clone()),
+                    title_text,
+                    title,
                     body,
                     weak_editor.clone(),
                     marker.range.clone(),
@@ -4175,6 +4185,74 @@ fn code_span_ranges(text: &str) -> Vec<Range<usize>> {
 /// tell it from a markdown link and open the note by name, as clicking a
 /// wikilink in the body does.
 const RENDERED_WIKILINK_SCHEME: &str = "suzuri-wikilink:";
+
+/// The destination scheme a `#tag` in a callout is rewritten to. The markdown
+/// crate knows no tags, but it lets a link choose its style by destination.
+const RENDERED_TAG_SCHEME: &str = "suzuri-tag:";
+
+/// Rewrites what a callout can hold and the markdown crate cannot read.
+fn callout_markdown(text: &str) -> String {
+    tag_link_text(&wikilink_link_text(text)).into_owned()
+}
+
+/// Rewrites each `#tag` to a link that `RENDERED_TAG_SCHEME` marks, by the
+/// rules `scan_tags` applies to the rest of the note.
+fn tag_link_text(text: &str) -> Cow<'_, str> {
+    if !text.contains('#') {
+        return Cow::Borrowed(text);
+    }
+    // Code is not prose, and a link cannot hold another link.
+    let excluded: Vec<Range<usize>> = pulldown_cmark::Parser::new(text)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            use pulldown_cmark::{Event, Tag};
+            matches!(
+                event,
+                Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_))
+                    | Event::Code(_)
+                    | Event::Html(_)
+                    | Event::InlineHtml(_)
+            )
+            .then_some(range)
+        })
+        .collect();
+
+    let mut out = String::new();
+    let mut copied = 0;
+    for (hash, _) in text.match_indices('#') {
+        if excluded.iter().any(|range| range.contains(&hash)) {
+            continue;
+        }
+        let Some(body) = tag_at(text, hash) else {
+            continue;
+        };
+        out.push_str(&text[copied..hash]);
+        // Unescaped, `#_draft_` would lose its underscores to emphasis.
+        let label = body.replace('_', "\\_");
+        out.push_str(&format!("[#{label}](<{RENDERED_TAG_SCHEME}{body}>)"));
+        copied = hash + 1 + body.len();
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+/// Escapes a line that would open a block, such as `1. Goals` or `# Goals`,
+/// so that it renders as the single line of text a callout title is.
+fn inline_only_markdown(line: &str) -> Cow<'_, str> {
+    let opens_paragraph = matches!(
+        pulldown_cmark::Parser::new(line).next(),
+        None | Some(pulldown_cmark::Event::Start(pulldown_cmark::Tag::Paragraph))
+    );
+    if opens_paragraph {
+        return Cow::Borrowed(line);
+    }
+    // An ordered list's marker is the punctuation after its number.
+    let marker = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    Cow::Owned(format!("{}\\{}", &line[..marker], &line[marker..]))
+}
 
 /// Wikilinks are concealed on the buffer text by `scan_wikilinks`, but a
 /// table cell, callout body, or embed is rendered by the markdown crate,
@@ -8228,7 +8306,8 @@ fn render_embed_block(
 #[allow(clippy::too_many_arguments)]
 fn render_callout_block(
     kind: CalloutKind,
-    title: SharedString,
+    title_text: SharedString,
+    title: Entity<Markdown>,
     body: Option<Entity<Markdown>>,
     editor: WeakEntity<Editor>,
     range: Range<Anchor>,
@@ -8240,7 +8319,29 @@ fn render_callout_block(
 ) -> RenderBlock {
     Arc::new(move |block_cx| {
         let accent = kind.accent(block_cx.app);
-        let style = block_markdown_style(block_cx.window, block_cx.app);
+        let mut style = block_markdown_style(block_cx.window, block_cx.app);
+        style.link_callback = Some(Rc::new(|destination, cx| {
+            destination
+                .starts_with(RENDERED_TAG_SCHEME)
+                .then(|| TextStyleRefinement {
+                    color: Some(cx.theme().colors().text_accent),
+                    background_color: Some(cx.theme().status().info_background),
+                    font_style: Some(gpui::FontStyle::Normal),
+                    ..Default::default()
+                })
+        }));
+        let mut title_style = style.clone();
+        title_style.base_text_style.color = accent;
+        title_style.base_text_style.font_weight = FontWeight::BOLD;
+        let ui_font = &theme_settings::ThemeSettings::get_global(block_cx.app).ui_font;
+        title_style.base_text_style.font_family = ui_font.family.clone();
+        title_style.base_text_style.font_fallbacks = ui_font.fallbacks.clone();
+        title_style.container_style.text.font_family = Some(ui_font.family.clone());
+        // Keeps the icons on the first line of a title that wraps.
+        let title_icon = {
+            let line_height = block_cx.line_height;
+            move |icon: Icon| h_flex().flex_none().h(line_height).child(icon)
+        };
         let gutter_width =
             block_cx.margins.gutter.full_width() + block_cx.em_width * indent_columns as f32;
         // The title row is the only stateful element in the card, so the
@@ -8256,6 +8357,11 @@ fn render_callout_block(
         let source_click_editor = editor.clone();
         let source_range = range.clone();
         let link_editor = editor.clone();
+        let link_range = range.clone();
+        let title_link_editor = editor.clone();
+        let title_click_editor = editor.clone();
+        let title_range = range.clone();
+        let title_click_range = range.clone();
 
         div()
             .pl(gutter_width)
@@ -8278,11 +8384,11 @@ fn render_callout_block(
                         h_flex()
                             .id(title_id)
                             .debug_selector({
-                                let title = title.clone();
-                                move || format!("mdlp-callout-title-{title}")
+                                let title_text = title_text.clone();
+                                move || format!("mdlp-callout-title-{title_text}")
                             })
                             .gap_1p5()
-                            .items_center()
+                            .items_start()
                             .when(collapsible, |this| {
                                 this.on_mouse_down(MouseButton::Left, |_, window, _| {
                                     window.prevent_default()
@@ -8291,19 +8397,57 @@ fn render_callout_block(
                                     toggle_callout(&toggle_editor, &toggle_range, collapsed, cx);
                                 })
                             })
-                            .child(
+                            .child(title_icon(
                                 Icon::new(kind.icon())
                                     .size(IconSize::Small)
                                     .color(Color::Custom(accent)),
-                            )
+                            ))
                             .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(accent)
-                                    .child(title.clone()),
+                                div().min_w_0().child(
+                                    MarkdownElement::new(title.clone(), title_style)
+                                        .on_url_click(move |url, window, cx| {
+                                            if url.starts_with(RENDERED_TAG_SCHEME) {
+                                                // A tag is text: on a collapsible title
+                                                // the click goes on to the row's toggle.
+                                                if !collapsible {
+                                                    reveal_at_source_index(
+                                                        &title_link_editor,
+                                                        &title_range,
+                                                        0,
+                                                        0,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                return;
+                                            }
+                                            // Following a link must not also toggle.
+                                            cx.stop_propagation();
+                                            open_rendered_link(
+                                                &title_link_editor,
+                                                &url,
+                                                None,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .on_source_click(move |_, _, window, cx| {
+                                            // Claimed either way, so that the title does
+                                            // not start a text selection instead.
+                                            collapsible
+                                                || reveal_at_source_index(
+                                                    &title_click_editor,
+                                                    &title_click_range,
+                                                    0,
+                                                    0,
+                                                    window,
+                                                    cx,
+                                                )
+                                        }),
+                                ),
                             )
                             .when(collapsible, |this| {
-                                this.child(
+                                this.child(title_icon(
                                     Icon::new(if collapsed {
                                         IconName::ChevronRight
                                     } else {
@@ -8311,13 +8455,24 @@ fn render_callout_block(
                                     })
                                     .size(IconSize::XSmall)
                                     .color(Color::Custom(accent)),
-                                )
+                                ))
                             }),
                     )
                     .when_some(body, |this, body| {
                         this.child(
                             MarkdownElement::new(body, style)
                                 .on_url_click(move |url, window, cx| {
+                                    if url.starts_with(RENDERED_TAG_SCHEME) {
+                                        reveal_at_source_index(
+                                            &link_editor,
+                                            &link_range,
+                                            0,
+                                            0,
+                                            window,
+                                            cx,
+                                        );
+                                        return;
+                                    }
                                     open_rendered_link(&link_editor, &url, None, window, cx)
                                 })
                                 .image_resolver(move |destination, _cx| {
@@ -11012,29 +11167,9 @@ impl Extraction<'_> {
                 continue;
             };
             for (hash, _) in region_text.match_indices('#') {
-                // A tag has to open a word. This is what keeps a URL fragment
-                // (`example.com/#top`) and a wikilink's heading target
-                // (`[[Note#section]]`) from reading as tags.
-                let opens_word = match region_text[..hash].chars().last() {
-                    None => true,
-                    Some(character) => character.is_whitespace(),
+                let Some(body) = tag_at(region_text, hash) else {
+                    continue;
                 };
-                if !opens_word {
-                    continue;
-                }
-                let body: String = region_text[hash + 1..]
-                    .chars()
-                    .take_while(|character| {
-                        character.is_alphanumeric() || matches!(character, '_' | '-' | '/')
-                    })
-                    .collect();
-                // Trailing separators belong to the prose, not the tag.
-                let body = body.trim_end_matches(['-', '/']);
-                // `#1` is an issue reference or a heading level; Obsidian
-                // likewise requires at least one non-numeric character.
-                if body.is_empty() || body.chars().all(|character| character.is_numeric()) {
-                    continue;
-                }
                 let start = region.start + hash;
                 let end = start + 1 + body.len();
                 if self
@@ -11168,6 +11303,31 @@ fn citation_keys(inner: &str) -> Vec<Range<usize>> {
         keys.push(at..at + 1 + key.len());
     }
     keys
+}
+
+/// The name of the tag whose `#` is at `hash`, if that is a tag at all.
+fn tag_at(text: &str, hash: usize) -> Option<&str> {
+    // A tag has to open a word. This is what keeps a URL fragment
+    // (`example.com/#top`) and a wikilink's heading target
+    // (`[[Note#section]]`) from reading as tags.
+    let opens_word = text[..hash]
+        .chars()
+        .next_back()
+        .is_none_or(char::is_whitespace);
+    if !opens_word {
+        return None;
+    }
+    let rest = &text[hash + 1..];
+    let end = rest
+        .find(|character: char| {
+            !(character.is_alphanumeric() || matches!(character, '_' | '-' | '/'))
+        })
+        .unwrap_or(rest.len());
+    // Trailing separators belong to the prose, not the tag.
+    let body = rest[..end].trim_end_matches(['-', '/']);
+    // `#1` is an issue reference or a heading level; Obsidian likewise
+    // requires at least one non-numeric character.
+    (!body.chars().all(char::is_numeric)).then_some(body)
 }
 
 /// Parses a callout's header line — `> [!type]`, `> [!type] Title`, with an

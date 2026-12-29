@@ -9892,3 +9892,96 @@ fn test_inline_code_is_drawn_and_wrapped_in_the_code_font() {
     });
     cx.quit();
 }
+
+#[test]
+fn test_callout_tags_follow_the_rules_of_the_note() {
+    let unchanged = |text: &str| assert_eq!(callout_markdown(text), text);
+    assert_eq!(
+        callout_markdown("#Daily and #area/methods-."),
+        "[#Daily](<suzuri-tag:Daily>) and [#area/methods](<suzuri-tag:area/methods>)-."
+    );
+    assert_eq!(
+        callout_markdown("#_my_draft_ next"),
+        "[#\\_my\\_draft\\_](<suzuri-tag:_my_draft_>) next"
+    );
+    assert_eq!(
+        callout_markdown("[[Note#part]] #a"),
+        "[Note#part](<suzuri-wikilink:Note#part>) [#a](<suzuri-tag:a>)"
+    );
+    unchanged("see #1, example.com/#top and \\#not");
+    unchanged("`#code` and [#label](https://example.com/#x)");
+    unchanged("```\n#include\n```");
+    unchanged("# Heading");
+}
+
+#[test]
+fn test_callout_titles_stay_one_line_of_text() {
+    for (title, expected) in [
+        ("1. Goals", "1\\. Goals"),
+        ("# Goals", "\\# Goals"),
+        ("- Goals", "\\- Goals"),
+        ("**Goals** for [[Daily]]", "**Goals** for [[Daily]]"),
+        ("#Daily", "#Daily"),
+        ("2026 goals", "2026 goals"),
+    ] {
+        assert_eq!(inline_only_markdown(title), expected);
+    }
+}
+
+#[gpui::test]
+async fn test_a_link_in_a_callout_title_opens_without_toggling(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {"
+        ˇplain line
+
+        > [!note]- [site](https://example.com) more #tag
+        > Body text.
+
+        > [!tip] [other](https://example.org) plain words
+        > Body text.
+    "});
+    cx.executor().run_until_parked();
+    // Where the title's text begins: after the row's icon and gap.
+    let click_text = |selector: &'static str, x: f32, cx: &mut EditorTestContext| {
+        let row = cx.cx.debug_bounds(selector).expect("the title is rendered");
+        let position = gpui::point(row.left() + gpui::px(x), row.center().y);
+        cx.cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.cx.simulate_click(position, Modifiers::none());
+        cx.executor().run_until_parked();
+    };
+    let folded_count = |cx: &mut EditorTestContext| {
+        callout_collapse_states(cx)
+            .into_iter()
+            .filter(|collapsed| *collapsed)
+            .count()
+    };
+    let folded = "mdlp-callout-title-[site](https://example.com) more #tag";
+    assert_eq!(folded_count(&mut cx), 1);
+
+    click_text(folded, 30., &mut cx);
+    assert_eq!(cx.cx.opened_url().as_deref(), Some("https://example.com"));
+    assert_eq!(
+        folded_count(&mut cx),
+        1,
+        "following the link must not unfold the callout"
+    );
+
+    // The words and the tag beside the link still toggle it.
+    click_text(folded, 80., &mut cx);
+    assert_eq!(folded_count(&mut cx), 0);
+    click_text(folded, 125., &mut cx);
+    assert_eq!(folded_count(&mut cx), 1);
+    assert!(!cx.display_text().contains("[!note]"));
+
+    // With nothing to toggle, the words reveal the source.
+    let plain = "mdlp-callout-title-[other](https://example.org) plain words";
+    click_text(plain, 30., &mut cx);
+    assert_eq!(cx.cx.opened_url().as_deref(), Some("https://example.org"));
+    assert!(!cx.display_text().contains("[!tip]"));
+    click_text(plain, 110., &mut cx);
+    assert!(
+        cx.display_text().contains("> [!tip]"),
+        "{}",
+        cx.display_text()
+    );
+}
