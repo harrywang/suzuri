@@ -2015,6 +2015,94 @@ async fn test_markdown_links_become_click_targets(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_link_destinations_are_read_as_markdown(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    for (source, expected) in [
+        ("[a](<https://example.com>)", Some("https://example.com")),
+        (
+            "[b](<https://example.com/a b>)",
+            Some("https://example.com/a b"),
+        ),
+        (
+            "[c](<https://example.com/a)b>)",
+            Some("https://example.com/a)b"),
+        ),
+        ("[d](<my notes/topic 1.md>)", Some("my notes/topic 1.md")),
+        (
+            "[e](<https://example.com/a%20b>)",
+            Some("https://example.com/a%20b"),
+        ),
+        ("[f](<notes.md> \"title\")", Some("notes.md")),
+        ("[g](foo\\_bar.md)", Some("foo_bar.md")),
+        ("[h](a\\b.md)", Some("a\\b.md")),
+        (
+            "[i](https://a.b/?x=1&amp;y=2)",
+            Some("https://a.b/?x=1&y=2"),
+        ),
+        (
+            "[j](https://a.b/?x=1&copy=2)",
+            Some("https://a.b/?x=1&copy=2"),
+        ),
+        ("[k](https://a.b/c_(d))", Some("https://a.b/c_(d)")),
+        ("[l](<>)", None),
+        ("![m](<my picture.png>)", Some("my picture.png")),
+        ("![n](my%20picture.png)", Some("my%20picture.png")),
+    ] {
+        cx.set_state(&format!("ˇfirst\n\n{source}\n\nlast\n"));
+        cx.executor().run_until_parked();
+        let destination = cx.update_editor(|editor, _, cx| {
+            let markers = extract_markers(editor, cx).expect("markdown has markers");
+            let link = markers.inline.iter().find_map(|marker| match &marker.kind {
+                InlineKind::Link {
+                    destination: LinkDestination::Markdown(destination),
+                    ..
+                } => Some(destination.to_string()),
+                _ => None,
+            });
+            link.or_else(|| {
+                markers.blocks.iter().find_map(|block| match &block.kind {
+                    BlockRenderKind::Image { destination, .. } => destination.clone(),
+                    _ => None,
+                })
+            })
+        });
+        assert_eq!(destination.as_deref(), expected, "{source}");
+    }
+}
+
+#[gpui::test]
+async fn test_opening_a_url_encodes_only_its_spaces(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    for (destination, opened) in [
+        ("https://example.com/a b", "https://example.com/a%20b"),
+        (
+            "https://example.com/a%20b c",
+            "https://example.com/a%20b%20c",
+        ),
+        ("https://example.com/a)b", "https://example.com/a)b"),
+    ] {
+        cx.update_editor(|_, window, cx| {
+            let editor = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                open_markdown_link(&editor, destination, window, cx)
+            });
+        });
+        cx.executor().run_until_parked();
+        assert_eq!(cx.cx.opened_url().as_deref(), Some(opened));
+    }
+}
+
+#[gpui::test]
+fn test_remote_image_urls_encode_their_spaces(cx: &mut TestAppContext) {
+    let image_cache = cx.update(|cx| RetainAllImageCache::new(cx));
+    let source = resolve_image_source("https://example.com/a%20b c.png", None, &image_cache);
+    let Some(ImageSource::Resource(Resource::Uri(uri))) = source else {
+        panic!("a remote image is loaded by its address");
+    };
+    assert_eq!(uri.as_ref(), "https://example.com/a%20b%20c.png");
+}
+
+#[gpui::test]
 async fn test_clicking_a_wikilink_opens_the_note(cx: &mut TestAppContext) {
     use project::Fs as _;
 
