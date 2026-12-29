@@ -7805,7 +7805,7 @@ fn open_markdown_link_from(
                 cx,
             );
         } else {
-            cx.open_url(destination);
+            cx.open_url(&encode_url_spaces(destination));
         }
         return;
     }
@@ -9202,6 +9202,32 @@ fn is_image_extension(extension: &str) -> bool {
     )
 }
 
+/// What a link destination names once its markdown syntax is read: enclosing
+/// `<...>`, backslash escapes, and character references. The syntax tree only
+/// gives the source text.
+fn parse_link_destination(source: &str) -> String {
+    let link = format!("[]({source})");
+    pulldown_cmark::Parser::new(&link)
+        .find_map(|event| match event {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) => {
+                Some(dest_url.to_string())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| source.to_string())
+}
+
+/// `<https://a.b/c d>` may contain spaces, which a URL may not. Encoding them
+/// here keeps the platform from doing it, since macOS then also encodes the
+/// `%` of the escapes already there.
+fn encode_url_spaces(url: &str) -> Cow<'_, str> {
+    if url.contains(' ') {
+        Cow::Owned(url.replace(' ', "%20"))
+    } else {
+        Cow::Borrowed(url)
+    }
+}
+
 fn resolve_image_source(
     destination: &str,
     base_directory: Option<&std::path::Path>,
@@ -9212,7 +9238,7 @@ fn resolve_image_source(
     }
     if destination.starts_with("http://") || destination.starts_with("https://") {
         return Some(ImageSource::Resource(Resource::Uri(SharedUri::from(
-            destination.to_string(),
+            encode_url_spaces(destination).into_owned(),
         ))));
     }
     let path = local_image_path(destination, base_directory)?;
@@ -10996,26 +11022,23 @@ impl Extraction<'_> {
         self.text.get(description.byte_range())
     }
 
-    /// A link's destination as written, or `None` for a link without one
-    /// (`[text]()`).
+    /// A link's destination, or `None` for a link without one (`[text]()`).
     fn link_node_destination(&self, link_node: tree_sitter::Node) -> Option<String> {
-        let destination = (0..link_node.child_count())
-            .filter_map(|index| link_node.child(index))
-            .find(|child| child.kind() == "link_destination")?;
-        self.text
-            .get(destination.byte_range())
-            .map(str::trim)
-            .filter(|destination| !destination.is_empty())
-            .map(|destination| destination.to_string())
+        self.destination(link_node)
+            .filter(|destination| !destination.trim().is_empty())
     }
 
     fn image_destination(&self, image_node: tree_sitter::Node) -> Option<String> {
-        let destination = (0..image_node.child_count())
-            .filter_map(|index| image_node.child(index))
+        self.destination(image_node)
+    }
+
+    fn destination(&self, node: tree_sitter::Node) -> Option<String> {
+        let destination = (0..node.child_count())
+            .filter_map(|index| node.child(index))
             .find(|child| child.kind() == "link_destination")?;
         self.text
             .get(destination.byte_range())
-            .map(|text| text.to_string())
+            .map(|source| parse_link_destination(source.trim()))
     }
 
     fn image_kind(&self, image_node: tree_sitter::Node) -> BlockRenderKind {
