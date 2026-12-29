@@ -347,7 +347,9 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
                     addon.focus_awaits_mouse_up = false;
                     addon.focused = true;
                 }
-                apply_decorations(editor, cx);
+                if selection_changes_decorations(editor, cx) {
+                    apply_decorations(editor, cx);
+                }
             }
             EditorEvent::Focused | EditorEvent::Blurred => {
                 let focused = matches!(event, EditorEvent::Focused);
@@ -719,6 +721,9 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         image_cache,
         markers: None,
         applied_blocks: Vec::new(),
+        applied_reveal: None,
+        #[cfg(test)]
+        decoration_passes: 0,
         markdown_blocks: HashMap::default(),
         selected_image: None,
         active_cell: None,
@@ -759,6 +764,11 @@ struct LivePreviewAddon {
     image_cache: Entity<RetainAllImageCache>,
     markers: Option<Arc<MarkerSet>>,
     applied_blocks: Vec<AppliedBlock>,
+    /// What the selection revealed when `apply_decorations` last ran, so that
+    /// a selection change that reveals nothing else can skip it.
+    applied_reveal: Option<AppliedReveal>,
+    #[cfg(test)]
+    decoration_passes: usize,
     markdown_blocks: HashMap<(usize, usize), (String, Entity<Markdown>, Subscription)>,
     /// The image widget currently selected (Obsidian-style click state),
     /// identified by its marker range.
@@ -1913,10 +1923,162 @@ struct DesiredBlock<'a> {
     embed: Option<EmbedState>,
 }
 
+/// The source range that shows an inline marker's syntax when the selection
+/// touches it: the marker's enclosing construct, or for list markers and the
+/// like the marker itself.
+fn inline_reveal_span(marker: &InlineMarker) -> &Range<Anchor> {
+    match &marker.kind {
+        InlineKind::Hide { reveal_span } => reveal_span,
+        // Math reveals when the selection touches the formula, so putting
+        // the cursor in it hands back the LaTeX to edit.
+        InlineKind::Bullet
+        | InlineKind::Checkbox { .. }
+        | InlineKind::Footnote { .. }
+        | InlineKind::Link { .. }
+        | InlineKind::Citation { .. }
+        | InlineKind::Math { .. } => &marker.range,
+    }
+}
+
+/// Every marker's reveal span, resolved once per buffer version. Resolving
+/// them is what made each mouse move of a drag cost time in proportion to the
+/// whole file (#263).
+struct RevealSpans {
+    markers: Arc<MarkerSet>,
+    edit_count: usize,
+    inline: Vec<Range<usize>>,
+    block_offsets: Vec<Range<usize>>,
+    block_rows: Vec<Range<u32>>,
+}
+
+impl RevealSpans {
+    fn new(markers: Arc<MarkerSet>, snapshot: &MultiBufferSnapshot) -> Self {
+        let offsets = |range: &Range<Anchor>| {
+            range.start.to_offset(snapshot).0..range.end.to_offset(snapshot).0
+        };
+        Self {
+            inline: markers
+                .inline
+                .iter()
+                .map(|marker| offsets(inline_reveal_span(marker)))
+                .collect(),
+            block_offsets: markers
+                .blocks
+                .iter()
+                .map(|block| offsets(&block.range))
+                .collect(),
+            block_rows: markers
+                .blocks
+                .iter()
+                .map(|block| {
+                    block.range.start.to_point(snapshot).row..block.range.end.to_point(snapshot).row
+                })
+                .collect(),
+            edit_count: snapshot.edit_count(),
+            markers,
+        }
+    }
+
+    fn is_current(&self, markers: &Arc<MarkerSet>, snapshot: &MultiBufferSnapshot) -> bool {
+        Arc::ptr_eq(&self.markers, markers) && self.edit_count == snapshot.edit_count()
+    }
+}
+
+/// Everything about the selection that `apply_decorations` acts on, as
+/// indices into the marker set. Equal values mean equal decorations.
+#[derive(Default, PartialEq)]
+struct RevealedMarkers {
+    inline: Vec<usize>,
+    headings: Vec<usize>,
+    blocks: Vec<usize>,
+    reveals_source: bool,
+}
+
+impl RevealedMarkers {
+    fn new(editor: &Editor, spans: &RevealSpans, snapshot: &MultiBufferSnapshot) -> Self {
+        if !editor_reveals_source(editor) {
+            return Self::default();
+        }
+        let selections = selection_offset_ranges(editor, snapshot);
+        let rows = selection_row_ranges(editor, snapshot);
+        let touched = |spans: &[Range<usize>]| {
+            spans
+                .iter()
+                .enumerate()
+                .filter(|(_, span)| touches_selection(&selections, span))
+                .map(|(index, _)| index)
+                .collect()
+        };
+        Self {
+            inline: touched(&spans.inline),
+            headings: if editor.selection_is_from_search() {
+                Vec::new()
+            } else {
+                touched(&spans.block_offsets)
+            },
+            blocks: spans
+                .block_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| rows_intersect(&rows, block.start, block.end))
+                .map(|(index, _)| index)
+                .collect(),
+            reveals_source: true,
+        }
+    }
+}
+
+struct AppliedReveal {
+    spans: RevealSpans,
+    revealed: RevealedMarkers,
+}
+
+fn touches_selection(selections: &[Range<usize>], span: &Range<usize>) -> bool {
+    selections
+        .iter()
+        .any(|selection| selection.start <= span.end && span.start <= selection.end)
+}
+
+fn editor_reveals_source(editor: &Editor) -> bool {
+    editor
+        .addon::<LivePreviewAddon>()
+        .is_none_or(|addon| !addon.reveal_requires_focus || addon.focused)
+}
+
+/// Whether the current selection calls for other decorations than the ones
+/// `apply_decorations` last applied. Runs for every mouse move of a drag, and
+/// a mouse can send a thousand of those a second.
+fn selection_changes_decorations(editor: &mut Editor, cx: &mut Context<Editor>) -> bool {
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let Some(addon) = editor.addon::<LivePreviewAddon>() else {
+        return false;
+    };
+    let (Some(markers), Some(applied)) = (&addon.markers, &addon.applied_reveal) else {
+        return true;
+    };
+    // An explicitly revealed block is hidden again by moving away from it.
+    if addon.source_revealed.is_some() || !applied.spans.is_current(markers, &snapshot) {
+        return true;
+    }
+    if RevealedMarkers::new(editor, &applied.spans, &snapshot) != applied.revealed {
+        return true;
+    }
+    // A vertical motion removes the widgets it is about to enter, and one that
+    // stops short of them leaves them to be put back here.
+    let editable_blocks = addon.editable_replacement_blocks();
+    editable_blocks
+        .into_iter()
+        .any(|(_, block_id)| editor.row_for_block(block_id, cx).is_none())
+}
+
 fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     let Some(addon) = editor.addon_mut::<LivePreviewAddon>() else {
         return;
     };
+    #[cfg(test)]
+    {
+        addon.decoration_passes += 1;
+    }
     let markers = addon.markers.clone();
     let image_cache = addon.image_cache.clone();
     let callout_collapse = addon.callout_collapse.clone();
@@ -1928,6 +2090,11 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         clear_decorations(editor, applied_blocks, cx);
         return;
     };
+    let spans = RevealSpans::new(markers.clone(), &snapshot);
+    let revealed = RevealedMarkers::new(editor, &spans, &snapshot);
+    if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+        addon.applied_reveal = Some(AppliedReveal { spans, revealed });
+    }
 
     let markdown_ranges = markers
         .blocks
@@ -1948,9 +2115,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     // decorations refresh.
     remove_stale_restored_folds(editor, cx);
 
-    let reveals_source = editor
-        .addon::<LivePreviewAddon>()
-        .is_none_or(|addon| !addon.reveal_requires_focus || addon.focused);
+    let reveals_source = editor_reveals_source(editor);
     let selection_rows = if reveals_source {
         selection_row_ranges(editor, &snapshot)
     } else {
@@ -1986,24 +2151,10 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         if start >= end {
             continue;
         }
-        // Per-token: reveal only when the selection touches the marker's
-        // enclosing construct (for list markers, the marker itself), leaving
-        // the rest of the line rendered.
-        let reveal_span = match &marker.kind {
-            InlineKind::Hide { reveal_span } => reveal_span,
-            // Math reveals when the selection touches the formula, so putting
-            // the cursor in it hands back the LaTeX to edit.
-            InlineKind::Bullet
-            | InlineKind::Checkbox { .. }
-            | InlineKind::Footnote { .. }
-            | InlineKind::Link { .. }
-            | InlineKind::Citation { .. }
-            | InlineKind::Math { .. } => &marker.range,
-        };
-        let span = reveal_span.start.to_offset(&snapshot).0..reveal_span.end.to_offset(&snapshot).0;
-        let revealed = selection_offsets
-            .iter()
-            .any(|selection| selection.start <= span.end && span.start <= selection.end);
+        // Per-token: the rest of the line stays rendered.
+        let span = inline_reveal_span(marker);
+        let span = span.start.to_offset(&snapshot).0..span.end.to_offset(&snapshot).0;
+        let revealed = touches_selection(&selection_offsets, &span);
         if revealed {
             continue;
         }
@@ -2038,9 +2189,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
             continue;
         }
         let revealed = !editor.selection_is_from_search()
-            && selection_offsets
-                .iter()
-                .any(|selection| selection.start <= end && start <= selection.end);
+            && touches_selection(&selection_offsets, &(start..end));
         if revealed {
             continue;
         }
@@ -2192,6 +2341,13 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
                     weak_editor.clone(),
                     cx,
                 );
+                // Whichever editor asked for the note first is the only one
+                // told when it arrives, so the others keep looking.
+                if matches!(state, EmbedState::Loading)
+                    && let Some(addon) = editor.addon_mut::<LivePreviewAddon>()
+                {
+                    addon.applied_reveal = None;
+                }
                 source = state.reuse_key();
                 Some(state)
             }
@@ -2690,6 +2846,16 @@ fn remove_stale_restored_folds(editor: &mut Editor, cx: &mut Context<Editor>) {
         return;
     };
     let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let untagged: Vec<Range<MultiBufferOffset>> = editor
+        .display_snapshot(cx)
+        .folds_in_range(MultiBufferOffset(0)..snapshot.len())
+        .filter(|fold| fold.placeholder.type_tag.is_none())
+        .map(|fold| fold.range.start.to_offset(&snapshot)..fold.range.end.to_offset(&snapshot))
+        .collect();
+    if untagged.is_empty() {
+        return;
+    }
+
     let marker_offsets: HashSet<(usize, usize)> = markers
         .inline
         .iter()
@@ -2700,18 +2866,9 @@ fn remove_stale_restored_folds(editor: &mut Editor, cx: &mut Context<Editor>) {
             )
         })
         .collect();
-
-    let display_snapshot = editor.display_snapshot(cx);
-    let stale: Vec<Range<MultiBufferOffset>> = display_snapshot
-        .folds_in_range(MultiBufferOffset(0)..snapshot.len())
-        .filter(|fold| fold.placeholder.type_tag.is_none())
-        .filter_map(|fold| {
-            let start = fold.range.start.to_offset(&snapshot);
-            let end = fold.range.end.to_offset(&snapshot);
-            marker_offsets
-                .contains(&(start.0, end.0))
-                .then_some(start..end)
-        })
+    let stale: Vec<Range<MultiBufferOffset>> = untagged
+        .into_iter()
+        .filter(|range| marker_offsets.contains(&(range.start.0, range.end.0)))
         .collect();
     if !stale.is_empty() {
         editor.unfold_ranges(&stale, false, false, cx);
@@ -2726,6 +2883,7 @@ fn clear_decorations(
     editor.set_concealments(TypeId::of::<LivePreviewFoldTag>(), Vec::new(), cx);
     if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
         addon.concealed_math.clear();
+        addon.applied_reveal = None;
     }
     apply_math_line_styles(editor, cx);
     if !applied_blocks.is_empty() {

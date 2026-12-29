@@ -1201,6 +1201,154 @@ async fn test_images_section_context(cx: &mut TestAppContext) {
     );
 }
 
+fn decoration_passes(cx: &mut EditorTestContext) -> usize {
+    cx.update_editor(|editor, _, _| {
+        editor
+            .addon::<LivePreviewAddon>()
+            .expect("live preview is attached")
+            .decoration_passes
+    })
+}
+
+/// What `apply_decorations` leaves on screen: the display text and the widgets.
+fn decorations(
+    editor: &mut Editor,
+    cx: &mut Context<Editor>,
+) -> (String, Vec<(usize, usize, bool)>) {
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let text = editor.display_text(cx);
+    let mut blocks = editor
+        .addon::<LivePreviewAddon>()
+        .expect("live preview is attached")
+        .applied_blocks
+        .iter()
+        .map(|block| {
+            (
+                block.range.start.to_offset(&snapshot).0,
+                block.range.end.to_offset(&snapshot).0,
+                block.below,
+            )
+        })
+        .collect::<Vec<_>>();
+    blocks.sort();
+    (text, blocks)
+}
+
+fn select_offsets(cx: &mut EditorTestContext, range: Range<usize>) {
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([MultiBufferOffset(range.start)..MultiBufferOffset(range.end)])
+        });
+    });
+    cx.executor().run_until_parked();
+}
+
+// A mouse can send a thousand moves a second, and each used to redo every
+// decoration in the file (#263).
+#[gpui::test]
+async fn test_selecting_redoes_decorations_only_when_the_reveal_changes(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let text = "- first item\n- second item\n\nplain words here\n";
+    cx.set_state(&format!("ˇ{text}"));
+    cx.executor().run_until_parked();
+
+    let plain = text.find("plain").expect("in the text");
+    select_offsets(&mut cx, plain..plain);
+    let before = decoration_passes(&mut cx);
+    for length in 1..10 {
+        select_offsets(&mut cx, plain..plain + length);
+    }
+    assert_eq!(decoration_passes(&mut cx), before);
+
+    // Extending over the second bullet reveals it, and only that step counts.
+    let second = text.find("- second").expect("in the text");
+    for start in (second..plain).rev() {
+        select_offsets(&mut cx, start..plain);
+    }
+    assert!(decoration_passes(&mut cx) > before);
+    assert!(decoration_passes(&mut cx) <= before + 2);
+    let shown = cx.update_editor(|editor, _, cx| editor.display_text(cx));
+    assert!(shown.contains("- second item"), "{shown:?}");
+}
+
+#[gpui::test]
+async fn test_skipping_decorations_shows_the_same_as_redoing_them(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let text = "# Title\n\nSome **bold** and [link](https://a.b) words.\n\n- [ ] task\n- item\n\n\
+                > quoted `code`\n\n```rust\nlet x = 1;\n```\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n\
+                ## Next\n\n$$\nx^2\n$$\n\nlast *words*\n";
+    cx.set_state(&format!("ˇ{text}"));
+    cx.executor().run_until_parked();
+
+    let mut skipped = 0;
+    for offset in 0..text.len() {
+        for range in [
+            offset..offset,
+            offset..(offset + 25).min(text.len()),
+            10..offset.max(10),
+        ] {
+            let before = decoration_passes(&mut cx);
+            select_offsets(&mut cx, range.clone());
+            skipped += usize::from(decoration_passes(&mut cx) == before);
+            cx.update_editor(|editor, _, cx| {
+                let shown = decorations(editor, cx);
+                apply_decorations(editor, cx);
+                assert_eq!(shown, decorations(editor, cx), "selecting {range:?}");
+            });
+        }
+    }
+    assert!(
+        skipped > 0,
+        "the comparison needs selections that were skipped"
+    );
+}
+
+#[gpui::test]
+async fn test_embed_loaded_for_another_editor_appears_on_selection(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let key = cx.update_editor(|editor, _, cx| EmbedKey {
+        source_directory: buffer_base_directory(editor, cx),
+        target: "Other".into(),
+        section: None,
+    });
+    let set_entry = |cx: &mut EditorTestContext, entry| {
+        cx.update(|_, cx| {
+            cx.default_global::<EmbedCache>()
+                .entries
+                .insert(key.clone(), entry)
+        });
+    };
+    set_entry(&mut cx, EmbedEntry::Pending);
+    cx.set_state("ˇplain words\n\n![[Other]]\n");
+    cx.executor().run_until_parked();
+    set_entry(
+        &mut cx,
+        EmbedEntry::Ready {
+            body: "loaded body".into(),
+            path: ProjectPath {
+                worktree_id: project::WorktreeId::from_usize(0),
+                path: util::rel_path::rel_path("Other.md").into(),
+            },
+            absolute: "/Other.md".into(),
+        },
+    );
+
+    select_offsets(&mut cx, 1..1);
+    let sources = cx.update_editor(|editor, _, _| {
+        editor
+            .addon::<LivePreviewAddon>()
+            .expect("live preview is attached")
+            .applied_blocks
+            .iter()
+            .map(|block| block.source.clone())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        sources.iter().any(|source| source.contains("loaded body")),
+        "{sources:?}"
+    );
+}
+
 #[gpui::test]
 async fn test_concealments_invisible_to_fold_machinery(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
