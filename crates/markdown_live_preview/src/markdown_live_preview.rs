@@ -33,8 +33,9 @@ use editor::{
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, ElementId, Empty, Entity, Focusable as _, Font,
     FontWeight, HighlightStyle, Hsla, ImageSource, IntoElement, MouseButton, MouseDownEvent,
-    Resource, RetainAllImageCache, SharedString, SharedUri, StrikethroughStyle, Subscription,
-    TextAlign, TextStyleRefinement, UnderlineStyle, WeakEntity, Window, actions, rems, svg,
+    Resource, RetainAllImageCache, SharedString, SharedUri, StrikethroughStyle, StyledText,
+    Subscription, TextAlign, TextStyleRefinement, UnderlineStyle, WeakEntity, Window, actions,
+    rems, svg,
 };
 use language::LanguageName;
 use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
@@ -8468,6 +8469,10 @@ fn fit_display_math(
     gpui::size(size.width * scale, size.height * scale)
 }
 
+/// The Properties card's text size, shared with the editor of a value so that
+/// opening it does not move the text.
+const PROPERTY_TEXT_SIZE: f32 = 0.85;
+
 /// Parses frontmatter (YAML `---` or TOML `+++`) into Properties-card rows.
 /// Deliberately shallow: top-level `key: value` lines, inline `[a, b]`
 /// arrays, and block lists. Nested mappings and multi-line scalars stay
@@ -8675,6 +8680,7 @@ fn start_property_edit(
     weak_editor: WeakEntity<Editor>,
     frontmatter_range: Range<Anchor>,
     key: String,
+    cursor: Option<usize>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -8692,8 +8698,25 @@ fn start_property_edit(
     };
 
     let property_editor = cx.new(|cx| {
-        let mut editor = Editor::single_line(window, cx);
-        editor.set_text(raw_value.trim(), window, cx);
+        let mut editor = Editor::auto_height_unbounded(1, window, cx);
+        editor.set_soft_wrap();
+        editor.set_offset_content(false, cx);
+        editor.set_text_style_refinement(TextStyleRefinement {
+            font_size: Some(rems(PROPERTY_TEXT_SIZE).into()),
+            line_height: Some(gpui::phi()),
+            ..Default::default()
+        });
+        let value = raw_value.trim();
+        editor.set_text(value, window, cx);
+        if let Some(cursor) = cursor {
+            // The card shows the value without its quotes.
+            let quote = (value.len() - unquote(value).len()) / 2;
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let cursor = snapshot.clip_offset(MultiBufferOffset(quote + cursor), text::Bias::Left);
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([cursor..cursor])
+            });
+        }
         editor
     });
     install_property_editor(
@@ -8779,9 +8802,14 @@ fn install_property_editor(
                 match created_key {
                     // Enter in the key editor chains straight into editing
                     // the new property's value, like Obsidian.
-                    Some(key) => {
-                        start_property_edit(weak.clone(), chain_range.clone(), key, window, cx)
-                    }
+                    Some(key) => start_property_edit(
+                        weak.clone(),
+                        chain_range.clone(),
+                        key,
+                        None,
+                        window,
+                        cx,
+                    ),
                     None => {
                         weak.update(cx, |editor, cx| refocus_main_editor(editor, window, cx))
                             .log_err();
@@ -8905,8 +8933,13 @@ fn render_frontmatter_block(
         let colors = block_cx.app.theme().colors().clone();
         let gutter_width = block_cx.margins.gutter.full_width();
         let max_width = block_cx.max_width;
+        // An editor rounds its line height to whole pixels. Unrounded, a
+        // wrapped value would change height when its editor opens.
+        let line_height = gpui::phi()
+            .to_pixels(rems(PROPERTY_TEXT_SIZE).into(), block_cx.window.rem_size())
+            .round();
 
-        // The single-line editor mounted in the row being edited, if any.
+        // The editor mounted in the row being edited, if any.
         let active = editor.upgrade().and_then(|entity| {
             let editor_ref = entity.read(block_cx.app);
             let snapshot = editor_ref
@@ -8984,16 +9017,24 @@ fn render_frontmatter_block(
             };
 
             let value_element: AnyElement = if let Some(active_editor) = active_value_editor {
-                div().w_full().child(active_editor).into_any_element()
+                div()
+                    .w_full()
+                    .px_1()
+                    .child(active_editor)
+                    .into_any_element()
             } else {
                 match &property.value {
                     FrontmatterValue::List(items) | FrontmatterValue::Mapping(items) => h_flex()
                         .id(("mdlp-property-list", index))
+                        .w_full()
+                        .min_w_0()
                         .flex_wrap()
                         .gap_1()
                         .cursor_pointer()
                         .children(items.iter().map(|item| {
                             div()
+                                .min_w_0()
+                                .max_w_full()
                                 .px_1p5()
                                 .rounded_md()
                                 .bg(colors.element_background)
@@ -9040,6 +9081,13 @@ fn render_frontmatter_block(
                     FrontmatterValue::Scalar(text) => {
                         let weak = editor.clone();
                         let edit_range = range.clone();
+                        let shown = display_scalar_property(text);
+                        // A date is shown in another form than it is written
+                        // in, so a position in it means nothing in the source.
+                        let shown_as_written = shown == *text;
+                        let shown = StyledText::new(shown);
+                        let layout = shown.layout().clone();
+                        let is_empty = text.is_empty();
                         div()
                             .id(("mdlp-property-value", index))
                             .w_full()
@@ -9048,18 +9096,24 @@ fn render_frontmatter_block(
                             .cursor_text()
                             .hover(|this| this.bg(colors.element_hover))
                             .map(|this| {
-                                if text.is_empty() {
+                                if is_empty {
                                     this.text_color(colors.text_muted).child("Empty")
                                 } else {
-                                    this.child(SharedString::from(display_scalar_property(text)))
+                                    this.child(shown)
                                 }
                             })
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                                 cx.stop_propagation();
+                                let cursor = (shown_as_written && !is_empty).then(|| match layout
+                                    .index_for_position(event.position)
+                                {
+                                    Ok(index) | Err(index) => index,
+                                });
                                 start_property_edit(
                                     weak.clone(),
                                     edit_range.clone(),
                                     key.clone(),
+                                    cursor,
                                     window,
                                     cx,
                                 );
@@ -9075,6 +9129,7 @@ fn render_frontmatter_block(
                     .child(
                         div()
                             .w(rems(9.))
+                            .flex_none()
                             .px_2()
                             .py_1()
                             .border_l_1()
@@ -9088,6 +9143,7 @@ fn render_frontmatter_block(
                     )
                     .child(
                         div()
+                            .debug_selector(move || format!("mdlp-property-{index}"))
                             .flex_1()
                             .min_w_0()
                             .px_2()
@@ -9158,12 +9214,15 @@ fn render_frontmatter_block(
                     .pt(gpui::px(14.))
                     .bg(colors.editor_background)
                     .gap_1()
-                    .text_size(rems(0.85))
+                    .text_size(rems(PROPERTY_TEXT_SIZE))
+                    .line_height(line_height)
                     .child(
                         h_flex()
                             .items_start()
-                            .child(table.flex_grow(1.))
-                            .child(v_flex().w(gpui::px(22.)).child(source_button)),
+                            // Without `min_w_0` the table is as wide as its
+                            // longest value, and nothing in it wraps.
+                            .child(table.flex_1().min_w_0())
+                            .child(v_flex().flex_none().w(gpui::px(22.)).child(source_button)),
                     )
                     .child(add_property),
             )

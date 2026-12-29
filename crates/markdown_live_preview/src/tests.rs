@@ -777,10 +777,10 @@ async fn test_frontmatter_property_edit_round_trip(cx: &mut TestAppContext) {
     });
     let editor = cx.editor.clone();
 
-    // Clicking a value mounts a single-line editor seeded with the raw value.
+    // Clicking a value mounts an editor seeded with the raw value.
     let weak = editor.downgrade();
     let edit_range = frontmatter_range.clone();
-    cx.update(|window, cx| start_property_edit(weak, edit_range, "title".into(), window, cx));
+    cx.update(|window, cx| start_property_edit(weak, edit_range, "title".into(), None, window, cx));
     let property_editor = cx.update_editor(|editor, _, _| {
         editor
             .addon::<LivePreviewAddon>()
@@ -823,6 +823,131 @@ async fn test_frontmatter_property_edit_round_trip(cx: &mut TestAppContext) {
     cx.executor().run_until_parked();
     let text = cx.update_editor(|editor, _, cx| editor.text(cx));
     assert!(text.contains("title: New Title\ntags: \n---"), "{text:?}");
+}
+
+fn property_bounds(cx: &mut EditorTestContext, index: usize) -> gpui::Bounds<Pixels> {
+    cx.cx
+        .debug_bounds(format!("mdlp-property-{index}").leak())
+        .expect("the property is rendered")
+}
+
+fn active_property_editor(cx: &mut EditorTestContext) -> Option<Entity<Editor>> {
+    cx.update_editor(|editor, _, _| {
+        let addon = editor.addon::<LivePreviewAddon>()?;
+        Some(addon.active_property.as_ref()?.editor.clone())
+    })
+}
+
+#[gpui::test]
+async fn test_long_frontmatter_values_wrap_inside_the_pane(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let long = "some words ".repeat(30);
+    let unbroken = "abcdefgh/".repeat(40);
+    cx.set_state(&format!(
+        "---\nshort: hi\nlong: {long}\nlink: {unbroken}\nlist: [{long}, b]\n---\n\nbodyˇ\n"
+    ));
+    for width in [500., 900.] {
+        cx.cx
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+        cx.executor().run_until_parked();
+        let pane = cx.update_editor(|editor, _, _| *editor.last_bounds().expect("editor drawn"));
+        let short = property_bounds(&mut cx, 0);
+        for index in 0..4 {
+            let row = property_bounds(&mut cx, index);
+            assert!(row.right() < pane.right(), "row {index} at {width}");
+            assert_eq!(row.size.width, short.size.width);
+            if index > 0 {
+                assert!(row.size.height > short.size.height * 1.5, "row {index}");
+            }
+        }
+
+        // Editing keeps the text inside the pane, at the height it had.
+        let row = property_bounds(&mut cx, 1);
+        cx.cx.simulate_click(
+            row.origin + gpui::point(gpui::px(16.), gpui::px(10.)),
+            Modifiers::none(),
+        );
+        cx.executor().run_until_parked();
+        assert!(active_property_editor(&mut cx).is_some());
+        let editing = property_bounds(&mut cx, 1);
+        assert_eq!(editing.size.width, row.size.width);
+        assert!(
+            (editing.size.height - row.size.height).abs() <= gpui::px(1.),
+            "{:?} became {:?} at {width}",
+            row.size.height,
+            editing.size.height
+        );
+        cx.update_editor(|editor, _, cx| commit_active_property(editor, cx));
+        cx.executor().run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn test_clicking_a_frontmatter_value_puts_the_cursor_there(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(
+        "---\nplain: alpha beta gamma\nquoted: \"alpha beta gamma\"\n\
+         date: 2026-03-01T00:00:00.000Z\n---\n\nbodyˇ\n",
+    );
+    cx.executor().run_until_parked();
+    let mut click = |index: usize, x: f32| {
+        let row = property_bounds(&mut cx, index);
+        let position = gpui::point(row.left() + gpui::px(x), row.center().y);
+        cx.cx.simulate_click(position, Modifiers::none());
+        cx.executor().run_until_parked();
+        let editor = active_property_editor(&mut cx).expect("the value is being edited");
+        cx.update(|_, cx| {
+            let editor = editor.read(cx);
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let head = editor.selections.newest_anchor().head();
+            (head.to_offset(&snapshot).0, snapshot.len().0)
+        })
+    };
+    // The text starts 12px into the row.
+    let (near, _) = click(0, 13.);
+    assert_eq!(near, 0);
+    let (middle, length) = click(0, 60.);
+    assert!(0 < middle && middle < length, "{middle}");
+    // The opening quote is not shown, so the same place is one byte further.
+    let (quoted, _) = click(1, 60.);
+    assert_eq!(quoted, middle + 1);
+    // A date is shown shortened, so its editor starts at the end.
+    let (date, length) = click(2, 30.);
+    assert_eq!(date, length);
+}
+
+#[gpui::test]
+async fn test_enter_commits_a_wrapping_widget_editor(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.update(|_, cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("the default keymap parses");
+        cx.bind_keys(bindings);
+    });
+    cx.set_state("---\ntitle: old\n---\n\n| a | b |\n| --- | --- |\n| cell | 2 |\n\nbodyˇ\n");
+    cx.executor().run_until_parked();
+
+    let row = property_bounds(&mut cx, 0);
+    cx.cx.simulate_click(row.center(), Modifiers::none());
+    cx.cx.simulate_input("er");
+    cx.simulate_keystroke("enter");
+    cx.executor().run_until_parked();
+    assert!(active_property_editor(&mut cx).is_none());
+
+    let cell = cell_bounds(&mut cx, "mdlp-cell-0-0");
+    cx.cx.simulate_click(
+        gpui::point(cell.right() - gpui::px(4.), cell.center().y),
+        Modifiers::none(),
+    );
+    cx.cx.simulate_input("s");
+    cx.simulate_keystroke("enter");
+    cx.executor().run_until_parked();
+    let text = cx.buffer_text();
+    assert!(text.contains("title: older\n---"), "{text:?}");
+    assert!(text.contains("| cells | 2 |"), "{text:?}");
 }
 
 fn applied_block_count(cx: &mut EditorTestContext) -> usize {
