@@ -2063,12 +2063,30 @@ fn selection_changes_decorations(editor: &mut Editor, cx: &mut Context<Editor>) 
     if RevealedMarkers::new(editor, &applied.spans, &snapshot) != applied.revealed {
         return true;
     }
-    // A vertical motion removes the widgets it is about to enter, and one that
-    // stops short of them leaves them to be put back here.
-    let editable_blocks = addon.editable_replacement_blocks();
-    editable_blocks
+    // The editor removes widgets on its own: a vertical motion the ones it is
+    // about to enter, even if it then stops short of them, and a search the one
+    // it puts the selection in. Whatever still belongs on screen is put back
+    // here. Looking a widget up is slow enough that a drag cannot check all.
+    let selection_ends = selection_row_ranges(editor, &snapshot)
         .into_iter()
-        .any(|(_, block_id)| editor.row_for_block(block_id, cx).is_none())
+        .flat_map(|rows| [rows.start..rows.start, rows.end..rows.end])
+        .collect::<Vec<_>>();
+    let removable_blocks = addon
+        .applied_blocks
+        .iter()
+        .filter(|block| {
+            matches!(block.kind, BlockRenderKind::Markdown) && !block.below
+                || rows_intersect(
+                    &selection_ends,
+                    block.range.start.to_point(&snapshot).row,
+                    block.range.end.to_point(&snapshot).row,
+                )
+        })
+        .map(|block| block.block_id)
+        .collect::<Vec<_>>();
+    removable_blocks
+        .into_iter()
+        .any(|block_id| editor.row_for_block(block_id, cx).is_none())
 }
 
 fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
@@ -2128,6 +2146,29 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
             let start = revealed.start.to_point(&snapshot).row;
             let end = revealed.end.to_point(&snapshot).row;
             rows_intersect(&selection_rows, start, end)
+        })
+        .or_else(|| {
+            // The editor can neither highlight a match inside a widget nor
+            // scroll to it, so a search shows the source instead.
+            if !editor.selection_is_from_search() {
+                return None;
+            }
+            markers
+                .blocks
+                .iter()
+                .find(|block| {
+                    matches!(
+                        block.kind,
+                        BlockRenderKind::Table(_)
+                            | BlockRenderKind::Image { .. }
+                            | BlockRenderKind::Frontmatter
+                    ) && rows_intersect(
+                        &selection_rows,
+                        block.range.start.to_point(&snapshot).row,
+                        block.range.end.to_point(&snapshot).row,
+                    )
+                })
+                .map(|block| block.range.clone())
         });
     if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
         addon.source_revealed = source_revealed.clone();

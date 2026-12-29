@@ -4146,6 +4146,127 @@ fn cell_bounds(cx: &mut EditorTestContext, selector: &'static str) -> gpui::Boun
     cx.cx.debug_bounds(selector).expect("cell rendered")
 }
 
+/// Jumps to an occurrence of `query` the way the search bar does.
+fn search_to(cx: &mut EditorTestContext, query: &str, occurrence: usize) {
+    cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let matches = snapshot
+            .text()
+            .match_indices(query)
+            .map(|(start, found)| {
+                snapshot.anchor_after(MultiBufferOffset(start))
+                    ..snapshot.anchor_before(MultiBufferOffset(start + found.len()))
+            })
+            .collect::<Vec<_>>();
+        let token = SearchToken::default();
+        editor.update_matches(&matches, Some(occurrence), token, window, cx);
+        editor.activate_match(occurrence, &matches, token, window, cx);
+    });
+    cx.executor().run_until_parked();
+}
+
+fn cursor_is_on_screen(cx: &mut EditorTestContext) -> bool {
+    cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        let head = editor
+            .selections
+            .newest_display(&snapshot.display_snapshot)
+            .head();
+        let top = editor.scroll_position(cx).y;
+        let visible = editor.visible_line_count().expect("editor drawn");
+        let row = f64::from(head.row().0);
+        row >= top && row + 1. <= top + visible
+    })
+}
+
+#[gpui::test]
+async fn test_search_shows_the_source_of_the_table_a_match_is_in(cx: &mut TestAppContext) {
+    let mut cx = long_table_context(cx).await;
+    let shown =
+        |cx: &mut EditorTestContext| cx.update_editor(|editor, _, cx| editor.display_text(cx));
+    assert!(!shown(&mut cx).contains("| a20 |"));
+
+    // Every step stays in one table, which each jump would remove again.
+    for start in [0., 20., 60.] {
+        for cell in ["b2 ", "b20 ", "b39 "] {
+            scroll_to_y(&mut cx, start);
+            search_to(&mut cx, cell, 0);
+            assert!(shown(&mut cx).contains("| a20 | b20 |"), "{cell}");
+            assert!(cursor_is_on_screen(&mut cx), "{cell} from {start}");
+        }
+    }
+
+    search_to(&mut cx, "more text", 0);
+    assert!(!shown(&mut cx).contains("| a20 |"), "the table is back");
+    cx.update_editor(|editor, _, cx| {
+        let blocks = editor
+            .addon::<LivePreviewAddon>()
+            .expect("live preview is attached")
+            .applied_blocks
+            .iter()
+            .map(|block| block.block_id)
+            .collect::<Vec<_>>();
+        assert!(!blocks.is_empty());
+        for block in blocks {
+            assert!(editor.row_for_block(block, cx).is_some());
+        }
+    });
+}
+
+#[gpui::test]
+async fn test_search_shows_source_only_where_the_current_match_is(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let text = "---\ntopic: mango\n---\n\nplain\n\n| a | b |\n| --- | --- |\n| fig | 2 |\n\n\
+                ![kiwi](missing.png)\n\n| c | d |\n| --- | --- |\n| plum | 4 |\n\nend\n";
+    cx.set_state(&format!("{text}ˇ"));
+    cx.executor().run_until_parked();
+
+    let sources = ["topic: mango", "| fig |", "![kiwi]", "| plum |"];
+    for (query, expected) in [
+        ("mango", Some(0)),
+        ("fig", Some(1)),
+        ("plum", Some(3)),
+        ("kiwi", Some(2)),
+        ("plain", None),
+    ] {
+        search_to(&mut cx, query, 0);
+        let shown = cx.update_editor(|editor, _, cx| editor.display_text(cx));
+        for (index, source) in sources.iter().enumerate() {
+            assert_eq!(
+                shown.contains(source),
+                expected == Some(index),
+                "{source:?} after searching {query:?} in {shown:?}"
+            );
+        }
+    }
+
+    // Only a search does this: an ordinary cursor leaves the table rendered.
+    let fig = text.find("fig").expect("in the text");
+    select_offsets(&mut cx, fig..fig);
+    let shown = cx.update_editor(|editor, _, cx| editor.display_text(cx));
+    assert!(!shown.contains("| fig |"), "{shown:?}");
+}
+
+// A search removes the widget its match is in, and skipping the decorations
+// afterwards left the raw source on screen (a regression from #263).
+#[gpui::test]
+async fn test_a_widget_the_editor_removed_is_put_back(cx: &mut TestAppContext) {
+    let mut cx = long_table_context(cx).await;
+    let text = cx.buffer_text();
+    let cell = text.find("a20").expect("in the text");
+    for offset in [cell, cell + 1] {
+        cx.update_editor(|editor, _, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let range = snapshot.anchor_after(MultiBufferOffset(offset))
+                ..snapshot.anchor_before(MultiBufferOffset(offset + 1));
+            editor.unfold_ranges(&[range], false, false, cx);
+        });
+        select_offsets(&mut cx, offset..offset);
+        let shown = cx.update_editor(|editor, _, cx| editor.display_text(cx));
+        assert!(!shown.contains("| a20 |"), "{shown:?}");
+    }
+}
+
 fn editor_top(cx: &mut EditorTestContext) -> Pixels {
     cx.update_editor(|editor, _, _| editor.last_bounds().expect("editor drawn").top())
 }
