@@ -16,7 +16,10 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
 };
 
 use collections::{HashMap, HashSet};
@@ -5545,6 +5548,172 @@ fn render_cell_editor(
         .into_any_element()
 }
 
+/// The part of the window the editor shows a table in: its top and height.
+type TableViewport = Rc<std::cell::Cell<Option<(gpui::Pixels, gpui::Pixels)>>>;
+
+/// Records the visible area for [`TableRows`]. This has to sit outside the
+/// table's own scroll container, which narrows the content mask to itself.
+///
+/// The editor masks blocks behind its sticky scroll lines only while painting,
+/// after the header has been placed. `covered_top` carries that height, in
+/// whole pixels, over to the next frame, which is requested whenever it changes.
+fn record_table_viewport(viewport: TableViewport, covered_top: Arc<AtomicU32>) -> impl IntoElement {
+    gpui::canvas(
+        {
+            let covered_top = covered_top.clone();
+            move |_, window, _| {
+                let mask = window.content_mask().bounds;
+                let covered = px(covered_top.load(Relaxed) as f32);
+                viewport.set(Some((mask.top() + covered, mask.size.height - covered)));
+                mask.top()
+            }
+        },
+        move |_, unmasked_top, window, _| {
+            let covered = f32::from(window.content_mask().bounds.top() - unmasked_top);
+            let covered = covered.ceil() as u32;
+            if covered_top.swap(covered, Relaxed) != covered {
+                window.request_animation_frame();
+            }
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+/// How far down a table's header moves to stay at the top of the viewport
+/// while the table's rows scroll under it.
+fn pinned_header_shift(
+    header: gpui::Bounds<gpui::Pixels>,
+    rows_bottom: gpui::Pixels,
+    viewport_top: gpui::Pixels,
+    viewport_height: gpui::Pixels,
+    edited_row: Option<gpui::Bounds<gpui::Pixels>>,
+) -> gpui::Pixels {
+    if header.size.height > viewport_height / 2. {
+        return gpui::Pixels::ZERO;
+    }
+    let shift = (viewport_top - header.top())
+        .min(rows_bottom - header.bottom())
+        .max(gpui::Pixels::ZERO);
+    let covers_edited_row = edited_row.is_some_and(|row| {
+        row.top() < header.bottom() + shift && row.bottom() > header.top() + shift
+    });
+    if covers_edited_row {
+        gpui::Pixels::ZERO
+    } else {
+        shift
+    }
+}
+
+/// A table's header and rows, stacked. The header is placed and painted last,
+/// so that it is above the rows once it is pinned.
+struct TableRows {
+    header: gpui::AnyElement,
+    rows: Vec<gpui::AnyElement>,
+    /// The row with an open cell editor, which the header must not cover.
+    edited_row: Option<usize>,
+    width: gpui::Pixels,
+    background: gpui::Hsla,
+    viewport: TableViewport,
+}
+
+impl gpui::Element for TableRows {
+    type RequestLayoutState = (gpui::LayoutId, Vec<gpui::LayoutId>);
+    /// The header's bounds while it is pinned.
+    type PrepaintState = Option<gpui::Bounds<gpui::Pixels>>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let header = self.header.request_layout(window, cx);
+        let rows = self
+            .rows
+            .iter_mut()
+            .map(|row| row.request_layout(window, cx))
+            .collect::<Vec<_>>();
+        let mut style = gpui::Style {
+            display: gpui::Display::Flex,
+            flex_direction: gpui::FlexDirection::Column,
+            flex_shrink: 0.,
+            ..Default::default()
+        };
+        style.size.width = self.width.into();
+        let children = std::iter::once(header).chain(rows.iter().copied());
+        (window.request_layout(style, children, cx), (header, rows))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        (header_layout, row_layouts): &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        for row in &mut self.rows {
+            row.prepaint(window, cx);
+        }
+
+        let header = window.layout_bounds(*header_layout);
+        let edited_row = self
+            .edited_row
+            .and_then(|row| row_layouts.get(row))
+            .map(|layout| window.layout_bounds(*layout));
+        let shift = self
+            .viewport
+            .get()
+            .map_or(gpui::Pixels::ZERO, |(top, height)| {
+                pinned_header_shift(header, bounds.bottom(), top, height, edited_row)
+            });
+        if shift == gpui::Pixels::ZERO {
+            self.header.prepaint(window, cx);
+            return None;
+        }
+
+        let offset = gpui::point(gpui::Pixels::ZERO, shift);
+        let pinned = header + offset;
+        // Keeps the mouse from reaching the rows underneath. A drag is let
+        // through, because the table itself, also underneath, takes the drop.
+        if !cx.has_active_drag() {
+            window.insert_hitbox(pinned, gpui::HitboxBehavior::BlockMouseExceptScroll);
+        }
+        window.with_element_offset(offset, |window| self.header.prepaint(window, cx));
+        Some(pinned)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        pinned: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for row in &mut self.rows {
+            row.paint(window, cx);
+        }
+        if let Some(pinned) = pinned {
+            window.paint_quad(gpui::fill(*pinned, self.background));
+        }
+        self.header.paint(window, cx);
+    }
+}
+
 fn render_table_block(
     structure: TableStructure,
     header_markdown: Vec<Vec<CellPiece>>,
@@ -5554,6 +5723,7 @@ fn render_table_block(
     table_range: Range<Anchor>,
     indent_columns: u32,
 ) -> RenderBlock {
+    let covered_top = Arc::new(AtomicU32::new(0));
     Arc::new(move |block_cx| {
         let style = {
             let mut style = block_markdown_style(block_cx.window, block_cx.app);
@@ -6173,39 +6343,41 @@ fn render_table_block(
             }
         };
         let accent = colors.border_focused;
-        grid =
-            grid.child(
+        let header_row = h_flex()
+            .items_stretch()
+            .when_some(row_insertion(None), |this, after| {
+                let bar = div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .h(gpui::px(3.))
+                    .bg(accent);
+                this.relative().child(if after {
+                    bar.bottom(gpui::px(-2.))
+                } else {
+                    bar.top(gpui::px(-2.))
+                })
+            })
+            .on_drag_move::<TableRowDrag>(row_track_drag(None))
+            .child(row_handle(None))
+            .child(
                 h_flex()
                     .items_stretch()
-                    .when_some(row_insertion(None), |this, after| {
-                        let bar = div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .h(gpui::px(3.))
-                            .bg(accent);
-                        this.relative().child(if after {
-                            bar.bottom(gpui::px(-2.))
-                        } else {
-                            bar.top(gpui::px(-2.))
-                        })
-                    })
-                    .on_drag_move::<TableRowDrag>(row_track_drag(None))
-                    .child(row_handle(None))
-                    .child(h_flex().items_stretch().children(
-                        header_markdown.iter().enumerate().map(|(column, pieces)| {
-                            let empty = Range {
-                                start: Anchor::Min,
-                                end: Anchor::Min,
-                            };
-                            let range = structure.header.get(column).unwrap_or(&empty);
-                            render_cell(range, pieces, column, None)
-                        }),
-                    )),
-            );
-        for (row_index, row_markdown) in rows_markdown.iter().enumerate() {
-            grid =
-                grid.child(
+                    .children(header_markdown.iter().enumerate().map(|(column, pieces)| {
+                        let empty = Range {
+                            start: Anchor::Min,
+                            end: Anchor::Min,
+                        };
+                        let range = structure.header.get(column).unwrap_or(&empty);
+                        render_cell(range, pieces, column, None)
+                    })),
+            )
+            .into_any_element();
+        let rows =
+            rows_markdown
+                .iter()
+                .enumerate()
+                .map(|(row_index, row_markdown)| {
                     h_flex()
                         .items_stretch()
                         .when_some(row_insertion(Some(row_index)), |this, after| {
@@ -6236,9 +6408,31 @@ fn render_table_block(
                                     .unwrap_or(&empty);
                                 render_cell(range, pieces, column, Some(row_index))
                             }),
-                        )),
-                );
-        }
+                        ))
+                        .into_any_element()
+                })
+                .collect();
+        let edited_row =
+            resolved
+                .as_ref()
+                .zip(active_range.as_ref())
+                .and_then(|(snapshot, active)| {
+                    structure.rows.iter().position(|row| {
+                        row.iter().any(|cell| {
+                            cell.start.to_offset(snapshot).0 == active.start
+                                && cell.end.to_offset(snapshot).0 == active.end
+                        })
+                    })
+                });
+        let viewport = Rc::new(std::cell::Cell::new(None));
+        let grid = grid.child(TableRows {
+            header: header_row,
+            rows,
+            edited_row,
+            width: grid_width,
+            background: colors.editor_background,
+            viewport: viewport.clone(),
+        });
 
         let add_column_editor = editor.clone();
         let add_column_range = table_range.clone();
@@ -6401,7 +6595,10 @@ fn render_table_block(
             // Flex, not block: the table column should take its content
             // width so the add-row strip and controls hug the grid.
             .flex()
+            .relative()
             .group("mdlp-table")
+            // First, so the table's rows can read the viewport it records.
+            .child(record_table_viewport(viewport, covered_top.clone()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
