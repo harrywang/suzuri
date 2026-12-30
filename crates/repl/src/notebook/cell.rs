@@ -2,6 +2,7 @@
 mod outputs;
 mod stream_text;
 mod text_output;
+mod wide_table;
 
 use outputs::CellOutput;
 // SUZURI: end
@@ -1193,7 +1194,8 @@ impl Render for CodeCell {
                             .bg(self.selected_bg_color(window, cx))
                             .child(self.gutter_output(window, cx))
                             .child(
-                                div().py_1p5().w_full().child(
+                                // SUZURI: `min_w_0`, or a wide output pushes the cell past its right edge.
+                                div().py_1p5().w_full().min_w_0().child(
                                     v_flex()
                                         .size_full()
                                         .flex_1()
