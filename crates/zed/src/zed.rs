@@ -1488,6 +1488,8 @@ fn initialize_pane(
             toolbar.add_item(solo_diff_style_toolbar, window, cx);
             let file_diff_style_toolbar = cx.new(FileDiffStyleToolbar::new);
             toolbar.add_item(file_diff_style_toolbar, window, cx);
+            let pdf_sidebar_button = cx.new(|_| pdf_viewer::PdfSidebarToolbarButton::new());
+            toolbar.add_item(pdf_sidebar_button, window, cx);
             let breadcrumbs = cx.new(|_| Breadcrumbs::new());
             toolbar.add_item(breadcrumbs, window, cx);
             let buffer_search_bar = cx.new(|cx| {

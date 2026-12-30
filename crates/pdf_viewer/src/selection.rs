@@ -295,7 +295,11 @@ impl PdfViewer {
         else {
             return;
         };
-        match link.target.clone() {
+        self.follow_link_target(link.target.clone(), cx);
+    }
+
+    pub(super) fn follow_link_target(&mut self, target: LinkTarget, cx: &mut Context<Self>) {
+        match target {
             LinkTarget::Uri(uri) => {
                 // A document can link anything the system knows how to open,
                 // including local files and applications, so only web and
