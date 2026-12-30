@@ -4,8 +4,11 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use editor::{Editor, EditorEvent, EditorMode, HighlightKey, MultiBuffer, SizingBehavior};
-use gpui::{Entity, EventEmitter, HighlightStyle, Task, prelude::*};
+use editor::{
+    Editor, EditorElement, EditorEvent, EditorMode, EditorStyle, HighlightKey, MultiBuffer,
+    SizingBehavior,
+};
+use gpui::{Entity, EventEmitter, HighlightStyle, Task, prelude::*, relative};
 use language::{Buffer, language_settings::SoftWrap};
 use settings::Settings as _;
 use terminal_view::terminal_element::convert_color;
@@ -14,7 +17,7 @@ use theme_settings::ThemeSettings;
 use ui::prelude::*;
 
 use super::stream_text::{StreamText, Style};
-use crate::repl_settings::ReplSettings;
+use crate::{outputs::plain, repl_settings::ReplSettings};
 
 /// Output with more lines than this scrolls in a box, unless it is expanded.
 const MAX_LINES: usize = 30;
@@ -110,8 +113,10 @@ impl TextOutput {
             refresh_delay: REFRESH_INTERVAL,
             refresh: None,
         };
-        this.stream.push(text);
-        this.refresh(cx);
+        if !text.is_empty() {
+            this.stream.push(text);
+            this.refresh(cx);
+        }
         this
     }
 
@@ -314,7 +319,7 @@ fn common_prefix_len(left: &str, right: &str) -> usize {
 }
 
 impl Render for TextOutput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_boxed = self.is_boxed(cx);
         let max_lines = max_lines(cx);
         self.editor.update(cx, |editor, _| {
@@ -330,6 +335,21 @@ impl Render for TextOutput {
         });
         let settings = ThemeSettings::get_global(cx);
         let line_height = settings.buffer_font_size(cx) * settings.line_height();
+        // An editor's own style would paint a background over that of the selected cell.
+        let style = EditorStyle {
+            background: cx.theme().system().transparent,
+            local_player: cx.theme().players().local(),
+            text: gpui::TextStyle {
+                color: cx.theme().colors().editor_foreground,
+                line_height: relative(settings.line_height()),
+                background_color: None,
+                ..plain::text_style(window, cx)
+            },
+            scrollbar_width: ui::EDITOR_SCROLLBAR_WIDTH,
+            syntax: cx.theme().syntax().clone(),
+            status: cx.theme().status().clone(),
+            ..Default::default()
+        };
         let label = if self.expanded {
             "Show less".to_string()
         } else {
@@ -346,7 +366,7 @@ impl Render for TextOutput {
                             .border_1()
                             .border_color(cx.theme().colors().border_variant)
                     })
-                    .child(self.editor.clone()),
+                    .child(EditorElement::new(&self.editor, style)),
             )
             .when(self.line_count > max_lines, |this| {
                 this.child(
@@ -450,7 +470,7 @@ mod tests {
                 .map(|line| format!("line {line}\n"))
                 .collect::<String>()
         };
-        let (output, cx) = open(&lines(0..30), cx);
+        let (opened, cx) = open(&lines(0..100), cx);
         let top = |output: &Entity<TextOutput>, cx: &mut VisualTestContext| {
             cx.run_until_parked();
             output.update(cx, |output, cx| {
@@ -459,8 +479,12 @@ mod tests {
                     .update(cx, |editor, cx| editor.scroll_position(cx).y)
             })
         };
+        // Opened from a file it starts at the top, and while printing at the end.
+        assert_eq!(top(&opened, cx), 0.);
+        let output = cx.update(|window, cx| cx.new(|cx| TextOutput::new("", window, cx)));
+        push(&output, &lines(0..30), cx);
+        assert_eq!(top(&output, cx), 0.);
         output.read_with(cx, |output, cx| assert!(!output.is_boxed(cx)));
-
         push(&output, &lines(30..100), cx);
         wait_for_refresh(cx);
         output.read_with(cx, |output, cx| assert!(output.is_boxed(cx)));

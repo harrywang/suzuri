@@ -233,8 +233,10 @@ impl CodeCell {
             view.update(cx, |view, cx| view.push(text, window, cx));
             return;
         }
+        let view = OutputView::text("", window, cx);
+        view.update(cx, |view, cx| view.push(text, window, cx));
         self.outputs.push(CellOutput {
-            view: OutputView::Text(OutputView::text(text, window, cx)),
+            view: OutputView::Text(view),
             serialized: nbformat::v4::Output::Stream {
                 name: stream.to_string(),
                 text: MultilineString(String::new()),
