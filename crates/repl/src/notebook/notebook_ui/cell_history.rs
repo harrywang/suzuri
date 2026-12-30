@@ -52,7 +52,7 @@ impl NotebookEditor {
         });
     }
 
-    fn commit_cells_change(&mut self, cx: &App) {
+    fn commit_cells_change(&mut self, cx: &mut Context<Self>) {
         let Some(before) = self.cell_history.pending.take() else {
             return;
         };
@@ -66,6 +66,7 @@ impl NotebookEditor {
         }
         history.redo_stack.clear();
         self.cell_history.last_change = self.selected_cell_version(cx);
+        cx.emit(autosave::NotebookEditorEvent::Edited);
     }
 
     /// Forgets every saved state, for when the cells are reloaded from the file.
@@ -180,7 +181,7 @@ impl NotebookEditor {
                 window.focus(&self.focus_handle, cx);
             }
         }
-        cx.emit(());
+        cx.emit(autosave::NotebookEditorEvent::Edited);
         cx.notify();
     }
 

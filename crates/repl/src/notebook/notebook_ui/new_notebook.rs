@@ -161,7 +161,7 @@ async fn create_notebook(
 /// notebook opens, in an environment the user did not choose (see
 /// `default_kernel_specification`).
 fn blank_notebook() -> Result<Vec<u8>> {
-    let mut contents = serde_json::to_vec_pretty(&serde_json::json!({
+    super::autosave::to_json(&serde_json::json!({
         "cells": [{
             "cell_type": "code",
             "execution_count": null,
@@ -173,9 +173,8 @@ fn blank_notebook() -> Result<Vec<u8>> {
         "metadata": { "language_info": { "name": "python" } },
         "nbformat": 4,
         "nbformat_minor": 5,
-    }))?;
-    contents.push(b'\n');
-    Ok(contents)
+    }))
+    .map(String::into_bytes)
 }
 
 #[cfg(test)]
@@ -195,6 +194,8 @@ mod tests {
         tree: serde_json::Value,
         cx: &mut TestAppContext,
     ) -> (Arc<FakeFs>, Entity<Project>) {
+        // An open notebook looks for Python environments on another thread.
+        cx.executor().allow_parking();
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
