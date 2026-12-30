@@ -14,8 +14,10 @@ use multi_buffer::MultiBufferOffset;
 use util::ResultExt as _;
 
 mod word_count;
+mod zoom_level;
 
 pub use word_count::{WordCount, WordCountSettings};
+pub use zoom_level::ZoomLevel;
 
 actions!(
     markdown,
