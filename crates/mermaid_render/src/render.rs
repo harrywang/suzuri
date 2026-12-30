@@ -31,7 +31,8 @@ pub fn render_to_svg(
     );
     let label_measurer = Arc::new(LabelMeasurer {
         svg_renderer: svg_renderer.clone(),
-        font_family: theme.font_family.clone(),
+        // SUZURI: the stack, so that labels are measured in the font they are drawn in.
+        font_family: theme.font_stack(),
         measurements: Mutex::new(Measurements {
             widths: HashMap::new(),
             remaining_budget: MEASUREMENT_BUDGET,
@@ -163,7 +164,8 @@ fn to_merman_config(theme: &MermaidTheme) -> Result<merman::SourcePresentationCo
         serde_json::json!({
             "look": "classic",
             "secure": secure_keys,
-            "fontFamily": theme.font_family,
+            // SUZURI: the stack, see DRAWABLE_CHINESE_FONT.
+            "fontFamily": theme.font_stack(),
             // resvg can't rasterize HTML `<foreignObject>` labels, so merman's
             // raster-safe pipeline replaces them with wrapped native SVG text.
             "htmlLabels": true,
