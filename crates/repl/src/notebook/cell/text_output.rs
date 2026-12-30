@@ -42,6 +42,7 @@ pub(super) struct TextOutput {
     background_keys: usize,
     line_count: usize,
     expanded: bool,
+    has_scrollbar: bool,
     last_refresh: Option<Instant>,
     refresh_delay: Duration,
     refresh: Option<Task<()>>,
@@ -88,6 +89,7 @@ impl TextOutput {
             editor.set_show_wrap_guides(false, cx);
             editor.disable_mouse_wheel_zoom();
             editor.hide_minimap_by_default(window, cx);
+            editor.set_show_vertical_scrollbar(false, cx);
             editor
         });
         cx.subscribe(&editor, |_, _, event, cx| {
@@ -109,6 +111,7 @@ impl TextOutput {
             background_keys: 0,
             line_count: 1,
             expanded: false,
+            has_scrollbar: false,
             last_refresh: None,
             refresh_delay: REFRESH_INTERVAL,
             refresh: None,
@@ -322,7 +325,11 @@ impl Render for TextOutput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_boxed = self.is_boxed(cx);
         let max_lines = max_lines(cx);
-        self.editor.update(cx, |editor, _| {
+        let scrollbar_changed = std::mem::replace(&mut self.has_scrollbar, is_boxed) != is_boxed;
+        self.editor.update(cx, |editor, cx| {
+            if scrollbar_changed {
+                editor.set_show_vertical_scrollbar(is_boxed, cx);
+            }
             editor.set_mode(EditorMode::Full {
                 scale_ui_elements_with_buffer_font_size: false,
                 show_active_line_background: false,
@@ -331,7 +338,7 @@ impl Render for TextOutput {
                 } else {
                     SizingBehavior::SizeByContent
                 },
-            })
+            });
         });
         let settings = ThemeSettings::get_global(cx);
         let line_height = settings.buffer_font_size(cx) * settings.line_height();
