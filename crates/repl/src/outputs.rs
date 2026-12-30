@@ -64,7 +64,7 @@ use crate::repl_settings::ReplSettings;
 use settings::Settings;
 
 /// When deciding what to render from a collection of mediatypes, we need to rank them in order of importance
-fn rank_mime_type(mimetype: &MediaType) -> usize {
+pub(crate) fn rank_mime_type(mimetype: &MediaType) -> usize {
     match mimetype {
         MediaType::DataTable(_) => 7,
         MediaType::Html(_) => 6,

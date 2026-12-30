@@ -40,6 +40,31 @@ impl NotebookEditor {
         }
     }
 
+    /// Shows new data in every output that the kernel gave this name to, in any cell.
+    pub(super) fn update_display(
+        &mut self,
+        update: &jupyter_protocol::UpdateDisplayData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(display_id) = update.transient.display_id.as_deref() else {
+            return;
+        };
+        let mut updated = false;
+        let mut is_running = false;
+        for cell in self.cell_map.values() {
+            if let Cell::Code(cell) = cell {
+                updated |= cell.update(cx, |cell, cx| {
+                    cell.update_display(display_id, &update.data, &update.metadata, window, cx)
+                });
+                is_running |= cell.read(cx).is_executing();
+            }
+        }
+        if updated {
+            self.outputs_changed(is_running, cx);
+        }
+    }
+
     /// Called as a running kernel is replaced. It will not answer the requests it was
     /// sent, so their cells would otherwise look busy forever. Cells queued behind a
     /// kernel that is still starting are left alone: they run once it is up.
@@ -180,6 +205,43 @@ mod tests {
             notebook.change_kernel(missing_kernel(), window, cx);
         });
         assert_eq!(running(&notebook, cx), [true, false, true]);
+    }
+
+    #[gpui::test]
+    async fn test_a_cell_updates_what_another_cell_has_shown(cx: &mut TestAppContext) {
+        use jupyter_protocol::{DisplayData, MediaType, Transient, UpdateDisplayData};
+
+        let json = notebook_json(&["one", "two"], true);
+        let (_, _, notebook, cx) = open_in_workspace(json, cx).await;
+        notebook.update_in(cx, |notebook, window, cx| {
+            let Some(Cell::Code(shown_in)) = notebook.cell_map.get(&notebook.cell_order[0]) else {
+                panic!("expected a code cell");
+            };
+            let shown_in = shown_in.clone();
+            let mut display = DisplayData::new(MediaType::Plain("old".into()).into());
+            display.transient = Some(Transient {
+                display_id: Some("chart".to_string()),
+            });
+            let display: JupyterMessage = display.into();
+            shown_in.update(cx, |cell, cx| cell.handle_message(&display, window, cx));
+
+            // Sent by the run of a cell that has shown nothing itself.
+            let update: JupyterMessage =
+                UpdateDisplayData::new(MediaType::Plain("new".into()).into(), "chart").into();
+            let update = update.with_parent(&display);
+            notebook.execution_requests.insert(
+                display.header.msg_id.clone(),
+                notebook.cell_order[1].clone(),
+            );
+            notebook.route(&update, window, cx);
+
+            let saved = shown_in.read(cx).to_nbformat_cell(cx);
+            let saved = serde_json::to_value(saved).unwrap();
+            assert_eq!(
+                saved["outputs"][0]["data"]["text/plain"],
+                serde_json::json!(["new"])
+            );
+        });
     }
 
     #[gpui::test]
