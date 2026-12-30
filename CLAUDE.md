@@ -396,6 +396,11 @@ same reason a running cell's outputs are saved every 30 seconds, not at every pa
 [zed#68371](https://github.com/zed-industries/zed/pull/68371) proposes autosave upstream;
 if a merge brings it in, keep `to_json`, `replace_contents` and `track_save`.
 
+**Run control (permanent).** `notebook_ui/run_control.rs` runs a cell once the kernel it
+asked for is chosen (upstream drops the run), stops cells whose kernel is replaced, and
+draws the "…" menu, a dead button upstream. `route` also ignores a kernel's `starting`
+status: it is sent once and nothing follows it, so read late it stuck on the status bar.
+
 **Notebook UX is built in the fork (permanent).** Upstream's notebook editor moves
 slowly, so Suzuri fills its gaps itself instead of waiting on Zed (#236): the logic
 goes in fork-owned modules beside `notebook_ui.rs` (as `notebook_ui/disk_sync.rs`
