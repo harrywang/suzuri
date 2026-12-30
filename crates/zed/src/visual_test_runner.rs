@@ -2688,7 +2688,7 @@ fn run_citation_pipeline_visual_tests(
         origin: point(px(0.0), px(0.0)),
         size: size(px(1280.0), px(800.0)),
     };
-    let project_for_window = project.clone();
+    let project_for_window = project;
     let app_state_for_window = app_state.clone();
     let workspace_window: WindowHandle<Workspace> = open_visual_window(
         cx,
@@ -2866,7 +2866,7 @@ fn run_link_click_visual_tests(
         origin: point(px(0.0), px(0.0)),
         size: size(px(1280.0), px(800.0)),
     };
-    let project_for_window = project.clone();
+    let project_for_window = project;
     let app_state_for_window = app_state.clone();
     let workspace_window: WindowHandle<Workspace> = open_visual_window(
         cx,
@@ -4264,7 +4264,7 @@ fn run_notebook_markdown_cell_visual_tests(
         origin: point(px(0.0), px(0.0)),
         size: size(px(1280.0), px(800.0)),
     };
-    let project_for_window = project.clone();
+    let project_for_window = project;
     let app_state_for_window = app_state.clone();
     let workspace_window: WindowHandle<Workspace> = open_visual_window(
         cx,
@@ -4422,7 +4422,7 @@ fn run_math_rendering_visual_tests(
         origin: point(px(0.0), px(0.0)),
         size: size(px(1280.0), px(800.0)),
     };
-    let project_for_window = project.clone();
+    let project_for_window = project;
     let app_state_for_window = app_state.clone();
     let workspace_window: WindowHandle<Workspace> = open_visual_window(
         cx,
