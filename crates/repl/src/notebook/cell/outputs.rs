@@ -56,7 +56,7 @@ impl OutputView {
         }
     }
 
-    fn render(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    fn render(&self, index: usize, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         match self {
             Self::Text(text) => Some(text.clone().into_any_element()),
             Self::Error {
@@ -95,12 +95,20 @@ impl OutputView {
                     window,
                     cx,
                 );
+                // Text limits its own height, by the same setting.
+                let max_height = match ReplSettings::get_global(cx).output_max_height_lines {
+                    0 => None,
+                    lines => Some(window.line_height() * lines as f32),
+                };
                 Some(
                     div()
-                        .id("rich-output")
+                        .id(("rich-output", index))
                         .w_full()
                         .when_some(max_width, |this, max_width| {
                             this.max_w(max_width).overflow_x_scroll()
+                        })
+                        .when_some(max_height, |this, max_height| {
+                            this.max_h(max_height).overflow_y_scroll()
                         })
                         .children(output.content(window, cx))
                         .into_any_element(),
@@ -152,8 +160,13 @@ impl CellOutput {
         }
     }
 
-    pub(super) fn render(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        self.view.render(window, cx)
+    pub(super) fn render(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.view.render(index, window, cx)
     }
 }
 

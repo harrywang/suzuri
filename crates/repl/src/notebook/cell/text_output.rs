@@ -341,7 +341,6 @@ impl Render for TextOutput {
             });
         });
         let settings = ThemeSettings::get_global(cx);
-        let line_height = settings.buffer_font_size(cx) * settings.line_height();
         // An editor's own style would paint a background over that of the selected cell.
         let style = EditorStyle {
             background: cx.theme().system().transparent,
@@ -357,6 +356,8 @@ impl Render for TextOutput {
             status: cx.theme().status().clone(),
             ..Default::default()
         };
+        // Rounded as the editor rounds it, or the box shows a sliver of one more line.
+        let line_height = style.text.line_height_in_pixels(window.rem_size());
         let label = if self.expanded {
             "Show less".to_string()
         } else {
