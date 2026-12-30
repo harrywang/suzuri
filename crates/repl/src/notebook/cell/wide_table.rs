@@ -54,6 +54,7 @@ pub(super) fn scroll_wide_tables(
     };
     div()
         .id((id.clone(), "wide-table"))
+        .debug_selector(|| "wide_table".into())
         .w_full()
         .restrict_scroll_to_axis()
         .custom_scrollbars(

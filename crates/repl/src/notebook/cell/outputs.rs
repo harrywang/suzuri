@@ -550,4 +550,28 @@ mod tests {
         assert!(prose.size.width <= px(800.));
         assert!(cells[1].size.height > one_line);
     }
+
+    #[gpui::test]
+    fn test_wide_table_stays_within_its_cell(cx: &mut TestAppContext) {
+        let row = "<td>1000003</td>".repeat(40);
+        let html = format!("<table><tr>{row}</tr><tr>{row}</tr></table>");
+        let (cell, cx) = open(
+            json!([{"output_type": "display_data", "metadata": {}, "data": {"text/html": html}}]),
+            cx,
+        );
+        let space = gpui::size(px(800.), px(600.));
+        cx.simulate_resize(space);
+        for _ in 0..2 {
+            cx.run_until_parked();
+            let cell = cell.clone();
+            cx.draw(gpui::Point::default(), space, move |_, _| {
+                div().w(px(800.)).child(cell)
+            });
+        }
+        let table = cx.debug_bounds("markdown_table").unwrap();
+        let visible = cx.debug_bounds("wide_table").unwrap();
+        assert!(table.size.width > px(2000.));
+        // The cell has 45px of padding and border on the right.
+        assert!(visible.right() <= px(755.), "{visible:?}");
+    }
 }
