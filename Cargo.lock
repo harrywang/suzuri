@@ -11250,6 +11250,7 @@ dependencies = [
  "editor",
  "gpui",
  "language",
+ "markdown_preview",
  "multi_buffer",
  "settings",
  "theme",
@@ -11257,6 +11258,7 @@ dependencies = [
  "ui",
  "util",
  "workspace",
+ "zed_actions",
 ]
 
 [[package]]
