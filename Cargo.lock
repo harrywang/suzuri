@@ -16513,6 +16513,7 @@ dependencies = [
  "nbformat",
  "picker",
  "project",
+ "project_panel",
  "regex",
  "remote",
  "serde",
