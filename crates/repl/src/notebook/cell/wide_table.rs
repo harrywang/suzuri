@@ -1,7 +1,9 @@
 //! Lets a table that is too wide for its cell scroll sideways. The Markdown renderer
 //! shrinks a table until it fits, down to one character per line.
 
-use gpui::{AnyElement, App, Font, FontWeight, Pixels, SharedString, TextRun, Window, px};
+use gpui::{
+    AnyElement, App, Font, FontWeight, Pixels, ScrollHandle, SharedString, TextRun, Window, px,
+};
 use markdown::{MarkdownFont, MarkdownStyle};
 use ui::{ScrollAxes, Scrollbars, WithScrollbar as _, prelude::*};
 
@@ -9,6 +11,12 @@ use ui::{ScrollAxes, Scrollbars, WithScrollbar as _, prelude::*};
 const MAX_WORD_WIDTH: f32 = 30.;
 const TABLE_BORDERS: Pixels = px(3.);
 const CELL_BORDER: Pixels = px(1.);
+
+#[derive(Default)]
+struct WideTables {
+    scroll_handle: ScrollHandle,
+    measured: Option<Measured>,
+}
 
 struct Measured {
     font: Font,
@@ -32,15 +40,17 @@ pub(super) fn scroll_wide_tables(
     let font_size = window.text_style().font_size.to_pixels(window.rem_size());
 
     // The output never changes, so it is measured again only for another font.
-    let measured = window.use_keyed_state((id.clone(), "table-width"), cx, |_, _| None::<Measured>);
-    let width = match measured.read(cx) {
+    let state = window.use_keyed_state((id.clone(), "wide-tables"), cx, |_, _| {
+        WideTables::default()
+    });
+    let width = match &state.read(cx).measured {
         Some(measured) if measured.font == font && measured.font_size == font_size => {
             measured.width
         }
         _ => {
             let width = narrowest_width(&source, &style, font_size, window);
-            measured.update(cx, |measured, _| {
-                *measured = Some(Measured {
+            state.update(cx, |state, _| {
+                state.measured = Some(Measured {
                     font,
                     font_size,
                     width,
@@ -52,19 +62,31 @@ pub(super) fn scroll_wide_tables(
     let Some(width) = width else {
         return content;
     };
+    let scroll_handle = state.read(cx).scroll_handle.clone();
+    // The scrollbar belongs to the outer element, or it would scroll away with the table.
+    // The padding keeps it off the last row.
     div()
-        .id((id.clone(), "wide-table"))
-        .debug_selector(|| "wide_table".into())
         .w_full()
-        .restrict_scroll_to_axis()
+        .pb_3()
+        .child(
+            div()
+                .id((id.clone(), "wide-table"))
+                .debug_selector(|| "wide_table".into())
+                .w_full()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&scroll_handle)
+                .child(div().min_w(width).text_size(font_size).child(content)),
+        )
         .custom_scrollbars(
-            Scrollbars::new(ScrollAxes::Horizontal)
+            Scrollbars::for_settings::<editor::EditorSettingsScrollbarProxy>()
                 .id((id, "wide-table-scrollbar"))
+                .show_along(ScrollAxes::Horizontal)
+                .tracked_scroll_handle(&scroll_handle)
                 .notify_content(),
             window,
             cx,
         )
-        .child(div().min_w(width).text_size(font_size).child(content))
         .into_any_element()
 }
 
