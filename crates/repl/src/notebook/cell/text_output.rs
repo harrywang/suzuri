@@ -527,4 +527,25 @@ mod tests {
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("one\ntwo"));
     }
+
+    #[gpui::test]
+    fn test_wide_output_scrolls_sideways(cx: &mut TestAppContext) {
+        let (output, cx) = open(&"wide ".repeat(1000), cx);
+        cx.run_until_parked();
+        let scroll = |x: f32, y: f32, cx: &mut VisualTestContext| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: gpui::point(gpui::px(20.), gpui::px(5.)),
+                delta: gpui::ScrollDelta::Lines(gpui::point(x, y)),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            output.update(cx, |output, cx| {
+                output
+                    .editor
+                    .update(cx, |editor, cx| editor.scroll_position(cx))
+            })
+        };
+        assert_eq!(scroll(0., -3., cx), gpui::point(0., 0.));
+        assert_eq!(scroll(-3., 0., cx), gpui::point(3., 0.));
+    }
 }
