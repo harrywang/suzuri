@@ -47,6 +47,9 @@ menu.workspace = true
 multi_buffer.workspace = true
 nbformat.workspace = true
 project.workspace = true
+# SUZURI: begin. New Notebook creates the file in the folder selected in the panel.
+project_panel.workspace = true
+# SUZURI: end
 regex.workspace = true
 remote.workspace = true
 jupyter-zmq-client.workspace = true

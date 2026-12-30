@@ -121,6 +121,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action("New", workspace::NewFile),
+                // SUZURI: a notebook needs a file, so New cannot turn into one.
+                MenuItem::action("New Notebook", zed_actions::notebook::NewNotebook),
                 MenuItem::action("New Window", workspace::NewWindow),
                 MenuItem::separator(),
                 #[cfg(not(target_os = "macos"))]

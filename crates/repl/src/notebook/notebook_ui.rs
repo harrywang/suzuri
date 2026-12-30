@@ -33,6 +33,8 @@ use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
 mod disk_sync;
 // SUZURI: undo and redo for moving, inserting and deleting cells.
 mod cell_history;
+// SUZURI: File → New Notebook.
+mod new_notebook;
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -80,6 +82,9 @@ pub(crate) const CONTROL_SIZE: f32 = 20.0;
 const NOTEBOOK_EXTENSION: &str = "ipynb";
 
 pub fn init(cx: &mut App) {
+    // SUZURI: see `new_notebook`.
+    new_notebook::init(cx);
+
     if cx.has_flag::<NotebookFeatureFlag>() || std::env::var("LOCAL_NOTEBOOK_DEV").is_ok() {
         workspace::register_project_item::<NotebookEditor>(cx);
     }
