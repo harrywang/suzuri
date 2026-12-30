@@ -324,7 +324,7 @@ the local copy once a merge brings the patch back as vendor code, and clear the 
 
 | Fix | Files | PR |
 | --- | --- | --- |
-| Notebook save destroyed rich outputs (`display_data` images, HTML tables, JSON) and rewrote `execute_result` as `display_data`; cell source also gained a trailing newline, churning every cell | `crates/repl/src/notebook/cell.rs`, `crates/repl/src/outputs.rs` | [zed#63064](https://github.com/zed-industries/zed/pull/63064) |
+| Notebook save destroyed rich outputs (`display_data` images, HTML tables, JSON) and rewrote `execute_result` as `display_data`; cell source also gained a trailing newline, churning every cell. The outputs half now lives in the fork's own `cell/outputs.rs`, which stays when upstream lands this: only the source half is a carried copy to drop | `crates/repl/src/notebook/cell.rs`, `crates/repl/src/outputs.rs` | [zed#63064](https://github.com/zed-industries/zed/pull/63064) |
 | Kernel picker offered an `ipykernel` install for externally managed interpreters, where no installer can succeed, and the failure toast showed uv's trailing `hint:` instead of the reason | `crates/repl/src/kernels/mod.rs`, `crates/repl/src/repl_editor.rs`, `crates/repl/src/components/kernel_options.rs` | [zed#63086](https://github.com/zed-industries/zed/pull/63086) (closed by us to fit the three-PR cap; to resubmit) |
 | Kernel picker showed a stale Python environment list: it was scanned once when the notebook opened, so a `.venv` created afterwards never appeared until the tab was reopened. The picker now rescans on open and updates in place. Since the 2026-12-08 merge the store observer lives inside upstream's lazily built picker ([zed#67825](https://github.com/zed-industries/zed/pull/67825)), so the local copy is no longer the PR's diff: rebuild a resubmission on #67825 | `crates/repl/src/components/kernel_options.rs`, `crates/repl/src/notebook/notebook_ui.rs`, `crates/zed/src/zed/quick_action_bar/repl_menu.rs` | [zed#64170](https://github.com/zed-industries/zed/pull/64170) (closed by us to fit the three-PR cap; to resubmit) |
 | Kernel picker buried the project's own `.venv` among global interpreters (sorted by ipykernel presence, then name). Environments inside the worktree now sort first. The cherry-pick's test fixture gained `can_install_ipykernel` to compile against the #63086 carry; take upstream's version when either lands | `crates/repl/src/kernels/mod.rs`, `crates/repl/src/components/kernel_options.rs` | [zed#64187](https://github.com/zed-industries/zed/pull/64187) (closed by us to fit the three-PR cap; to resubmit) |
@@ -400,6 +400,14 @@ if a merge brings it in, keep `to_json`, `replace_contents` and `track_save`.
 asked for is chosen (upstream drops the run), stops cells whose kernel is replaced, and
 draws the "…" menu, a dead button upstream. `route` also ignores a kernel's `starting`
 status: it is sent once and nothing follows it, so read late it stuck on the status bar.
+
+**Outputs (permanent).** The fork owns how a code cell's outputs change, are drawn and
+are saved: `cell/outputs.rs`, `cell/stream_text.rs` (carriage returns, backspaces and
+cursor movement, applied to the saved text too) and `cell/text_output.rs` (text in a
+read-only editor, boxed above 30 lines or `repl.output_max_height_lines`). Upstream's
+`TerminalOutput` keeps 32 lines and lays them all out on every frame, 36 ms at 10,000
+lines, so do not go back to it in a merge; it still serves the inline REPL. An output read
+from a file is saved as it was until something is printed to it.
 
 **Notebook UX is built in the fork (permanent).** Upstream's notebook editor moves
 slowly, so Suzuri fills its gaps itself instead of waiting on Zed (#236): the logic

@@ -1,3 +1,10 @@
+// SUZURI: begin. Output that updates in place, and long text output.
+mod outputs;
+mod stream_text;
+mod text_output;
+
+use outputs::CellOutput;
+// SUZURI: end
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,20 +14,15 @@ use gpui::{
     App, Entity, EventEmitter, Focusable, Hsla, InteractiveElement, RetainAllImageCache,
     StatefulInteractiveElement, Task, prelude::*,
 };
-use jupyter_protocol::{JupyterMessage, JupyterMessageContent, ReplyStatus, Stdio};
+use jupyter_protocol::{JupyterMessage, JupyterMessageContent, ReplyStatus};
 use language::{Buffer, Language, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use nbformat::v4::{CellId, CellMetadata, CellType};
-use settings::Settings as _;
 use ui::{CommonAnimationExt, IconButtonShape, prelude::*};
 use util::ResultExt;
 use zed_actions::notebook::InterruptKernel;
 
-use crate::{
-    notebook::{CODE_BLOCK_INSET, GUTTER_WIDTH},
-    outputs::{Output, plain, plain::TerminalOutput, user_error::ErrorView},
-    repl_settings::ReplSettings,
-};
+use crate::notebook::{CODE_BLOCK_INSET, GUTTER_WIDTH};
 
 #[derive(Copy, Clone, PartialEq, PartialOrd)]
 pub enum CellPosition {
@@ -119,45 +121,6 @@ pub(crate) enum MovementDirection {
 const KERNEL_ERROR_NAME: &str = "Kernel Error";
 const KERNEL_ERROR_VALUE: &str = "cell could not be executed";
 
-/// A rendered output paired with the notebook representation it was built from.
-///
-/// [`Output`] renders only the richest mime type in a bundle and drops the rest,
-/// and images, tables and HTML have no path back to nbformat at all, so saving
-/// has to write this retained copy rather than re-derive one from what is on
-/// screen. Keeping the two together means an output cannot be rendered without
-/// also being saveable.
-pub(super) struct CellOutput {
-    view: Output,
-    serialized: nbformat::v4::Output,
-}
-
-impl CellOutput {
-    fn from_nbformat(output: &nbformat::v4::Output, window: &mut Window, cx: &mut App) -> Self {
-        let view = match output {
-            nbformat::v4::Output::Stream { text, .. } => Output::Stream {
-                content: cx.new(|cx| TerminalOutput::from(&text.0, window, cx)),
-            },
-            nbformat::v4::Output::DisplayData(display_data) => {
-                Output::new(&display_data.data, None, window, cx)
-            }
-            nbformat::v4::Output::ExecuteResult(execute_result) => {
-                Output::new(&execute_result.data, None, window, cx)
-            }
-            nbformat::v4::Output::Error(error) => Output::ErrorOutput(ErrorView {
-                ename: error.ename.clone(),
-                evalue: error.evalue.clone(),
-                traceback: cx
-                    .new(|cx| TerminalOutput::from(&error.traceback.join("\n"), window, cx)),
-            }),
-        };
-
-        Self {
-            view,
-            serialized: output.clone(),
-        }
-    }
-}
-
 /// Splits cell source the way the notebook format stores it: one entry per line,
 /// each keeping its trailing newline, with no newline added to the last line.
 /// Appending one unconditionally rewrites every cell the first time a notebook is
@@ -166,17 +129,6 @@ fn split_source_lines(source: &str) -> Vec<String> {
     source
         .split_inclusive('\n')
         .map(|line| line.to_string())
-        .collect()
-}
-
-fn convert_outputs(
-    outputs: &Vec<nbformat::v4::Output>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Vec<CellOutput> {
-    outputs
-        .iter()
-        .map(|output| CellOutput::from_nbformat(output, window, cx))
         .collect()
 }
 
@@ -250,13 +202,12 @@ impl Cell {
                 outputs,
             } => {
                 let text = source.concat();
-                let outputs = convert_outputs(outputs, window, cx);
 
                 Cell::Code(cx.new(|cx| {
                     CodeCell::new(
                         CellSource::Existing {
                             execution_count: *execution_count,
-                            outputs,
+                            outputs: outputs.clone(),
                         },
                         id.clone(),
                         metadata.clone(),
@@ -751,6 +702,8 @@ pub struct CodeCell {
     execution_duration: Option<Duration>,
     // SUZURI: whether the last run ended in an error.
     execution_failed: bool,
+    // SUZURI: set by `clear_output(wait=True)`.
+    clear_before_next_output: bool,
     is_executing: bool,
 }
 
@@ -762,12 +715,12 @@ pub(super) enum CellSource {
     /// Backed by an existing notebook cell
     Existing {
         execution_count: Option<i32>,
-        outputs: Vec<CellOutput>,
+        outputs: Vec<nbformat::v4::Output>,
     },
 }
 
 impl CellSource {
-    fn into_outputs(self) -> (Option<i32>, Vec<CellOutput>) {
+    fn into_outputs(self) -> (Option<i32>, Vec<nbformat::v4::Output>) {
         match self {
             CellSource::Existing {
                 execution_count,
@@ -823,6 +776,11 @@ impl CodeCell {
         });
 
         let (execution_count, outputs) = cell_source.into_outputs();
+        // SUZURI: see `outputs`.
+        let outputs = outputs
+            .iter()
+            .map(|output| CellOutput::from_nbformat(output, window, cx))
+            .collect();
 
         Self {
             id,
@@ -836,6 +794,7 @@ impl CodeCell {
             execution_start_time: None,
             execution_duration: None,
             execution_failed: false,
+            clear_before_next_output: false,
             is_executing: false,
             _language_task: language_task,
             _reparse_task: reparse_task,
@@ -875,7 +834,7 @@ impl CodeCell {
         let source = self.current_source(cx);
         let source_lines: Vec<String> = split_source_lines(&source);
 
-        let outputs = self.outputs_to_nbformat();
+        let outputs = self.outputs_to_nbformat(cx);
 
         nbformat::v4::Cell::Code {
             id: self.id.clone(),
@@ -886,10 +845,10 @@ impl CodeCell {
         }
     }
 
-    fn outputs_to_nbformat(&self) -> Vec<nbformat::v4::Output> {
+    fn outputs_to_nbformat(&self, cx: &App) -> Vec<nbformat::v4::Output> {
         self.outputs
             .iter()
-            .map(|output| output.serialized.clone())
+            .map(|output| output.to_nbformat(cx))
             .collect()
     }
 
@@ -899,6 +858,7 @@ impl CodeCell {
 
     pub fn clear_outputs(&mut self) {
         self.outputs.clear();
+        self.clear_before_next_output = false;
         self.execution_duration = None;
     }
 
@@ -935,18 +895,7 @@ impl CodeCell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.outputs.push(CellOutput {
-            view: Output::ErrorOutput(ErrorView {
-                ename: KERNEL_ERROR_NAME.to_string(),
-                evalue: KERNEL_ERROR_VALUE.to_string(),
-                traceback: cx.new(|cx| TerminalOutput::from(error_message, window, cx)),
-            }),
-            serialized: nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
-                ename: KERNEL_ERROR_NAME.to_string(),
-                evalue: KERNEL_ERROR_VALUE.to_string(),
-                traceback: error_message.lines().map(|line| line.to_string()).collect(),
-            }),
-        });
+        self.push_kernel_error(error_message, window, cx);
         self.execution_start_time = None;
         self.is_executing = false;
         cx.notify();
@@ -976,39 +925,6 @@ impl CodeCell {
         cx: &mut Context<Self>,
     ) {
         match &message.content {
-            JupyterMessageContent::StreamContent(stream) => {
-                self.outputs.push(CellOutput {
-                    view: Output::Stream {
-                        content: cx.new(|cx| TerminalOutput::from(&stream.text, window, cx)),
-                    },
-                    serialized: nbformat::v4::Output::Stream {
-                        name: match stream.name {
-                            Stdio::Stdout => "stdout".to_string(),
-                            Stdio::Stderr => "stderr".to_string(),
-                        },
-                        text: nbformat::v4::MultilineString(stream.text.clone()),
-                    },
-                });
-            }
-            JupyterMessageContent::DisplayData(display_data) => {
-                self.outputs.push(CellOutput {
-                    view: Output::new(&display_data.data, None, window, cx),
-                    serialized: nbformat::v4::Output::DisplayData(nbformat::v4::DisplayData {
-                        data: display_data.data.clone(),
-                        metadata: display_data.metadata.clone(),
-                    }),
-                });
-            }
-            JupyterMessageContent::ExecuteResult(execute_result) => {
-                self.outputs.push(CellOutput {
-                    view: Output::new(&execute_result.data, None, window, cx),
-                    serialized: nbformat::v4::Output::ExecuteResult(nbformat::v4::ExecuteResult {
-                        execution_count: execute_result.execution_count,
-                        data: execute_result.data.clone(),
-                        metadata: execute_result.metadata.clone(),
-                    }),
-                });
-            }
             JupyterMessageContent::ExecuteInput(input) => {
                 self.execution_count = serde_json::to_value(&input.execution_count)
                     .ok()
@@ -1024,23 +940,8 @@ impl CodeCell {
                     self.finish_execution();
                 }
             },
-            JupyterMessageContent::ErrorOutput(error) => {
-                self.outputs.push(CellOutput {
-                    view: Output::ErrorOutput(ErrorView {
-                        ename: error.ename.clone(),
-                        evalue: error.evalue.clone(),
-                        traceback: cx.new(|cx| {
-                            TerminalOutput::from(&error.traceback.join("\n"), window, cx)
-                        }),
-                    }),
-                    serialized: nbformat::v4::Output::Error(nbformat::v4::ErrorOutput {
-                        ename: error.ename.clone(),
-                        evalue: error.evalue.clone(),
-                        traceback: error.traceback.clone(),
-                    }),
-                });
-            }
-            _ => {}
+            // SUZURI: see `outputs`.
+            _ => self.handle_output_message(message, window, cx),
         }
         cx.notify();
     }
@@ -1214,14 +1115,6 @@ impl RunnableCell for CodeCell {
 
 impl Render for CodeCell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let output_max_height = ReplSettings::get_global(cx).output_max_height_lines;
-        let output_max_height = if output_max_height > 0 {
-            Some(window.line_height() * output_max_height as f32)
-        } else {
-            None
-        };
-        let output_max_width =
-            plain::max_width_for_columns(ReplSettings::get_global(cx).max_columns, window, cx);
         // get the language from the editor's buffer
         let language_name = self
             .editor
@@ -1366,15 +1259,13 @@ impl Render for CodeCell {
                                                     "output-scroll",
                                                 ))
                                                 .w_full()
-                                                .when_some(output_max_width, |div, max_width| {
-                                                    div.max_w(max_width).overflow_x_scroll()
-                                                })
-                                                .when_some(output_max_height, |div, max_height| {
-                                                    div.max_h(max_height).overflow_y_scroll()
-                                                })
-                                                .children(self.outputs.iter().map(|output| {
-                                                    div().children(output.view.content(window, cx))
-                                                })),
+                                                .children(self.outputs.iter().enumerate().map(
+                                                    |(index, output)| {
+                                                        div().children(
+                                                            output.render(index, window, cx),
+                                                        )
+                                                    },
+                                                )),
                                         ),
                                 ),
                             ),

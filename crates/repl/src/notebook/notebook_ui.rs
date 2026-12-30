@@ -2305,6 +2305,12 @@ impl KernelSession for NotebookEditor {
             cx.notify();
         }
 
+        // SUZURI: see `run_control`. Any cell can update what another one has shown.
+        if let JupyterMessageContent::UpdateDisplayData(update) = &message.content {
+            self.update_display(update, window, cx);
+            return;
+        }
+
         // Handle cell-specific messages
         if let Some(parent_header) = &message.parent_header {
             if let Some(cell_id) = self.execution_requests.get(&parent_header.msg_id) {
