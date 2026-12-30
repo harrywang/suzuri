@@ -27,7 +27,7 @@ The fork's own changes are small and additive:
 | --- | --- |
 | Live preview (the feature) | `crates/markdown_live_preview/` |
 | Mermaid's `layered` layout, the stand-in for ELK, whose EPL-2.0 port a GPL build cannot ship (#227). `test_mermaid_layered_layout_is_available` fails if a merge drops it | `crates/mermaid_render/Cargo.toml` (one feature) |
-| Mermaid labels in Chinese on macOS: a font usvg can draw is named ahead of PingFang, whose `hvgl` outlines it cannot (`suzuri_chinese_labels_are_drawn` fails if a merge drops it; delete once GPUI's `fallback_font` skips such fonts for SVG text). Gray theme accents, such as Suzuri's first cursor color, are not used as node fills | `crates/mermaid_render/src/mermaid_render.rs`, `crates/mermaid_render/src/render.rs` (two tagged lines) |
+| Mermaid labels in Chinese on macOS: a font usvg can draw is named ahead of PingFang, whose `hvgl` outlines it cannot (`suzuri_chinese_labels_are_drawn` fails if a merge drops it; delete once GPUI's `fallback_font` skips such fonts for SVG text). Nodes are colored one by one only in mindmap and kanban diagrams, as in Mermaid, where Zed also colors flowchart, state, block and architecture nodes; gray theme accents, such as Suzuri's first cursor color, are never node fills | `crates/mermaid_render/src/mermaid_render.rs`, `crates/mermaid_render/src/render.rs` (two tagged lines), `crates/mermaid_render/tests/check_invalid_attrs.rs` (expected fills) |
 | LaTeX math rendering for live preview | `crates/math_render/` |
 | PDF viewer (adopted from zed#51040) | `crates/pdf_viewer/` |
 | Live Typst/LaTeX preview | `crates/typeset_preview/` |

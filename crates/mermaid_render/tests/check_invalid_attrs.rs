@@ -117,8 +117,21 @@ fn editor_palette_is_painted_across_families() -> Result<()> {
     let renderer = test_svg_renderer(gpui_platform::current_text_system());
     for theme in [MermaidTheme::default(), dark_theme()] {
         for (source, fills) in [
-            ("flowchart LR\nA --> B", &theme.accents[..2]),
-            ("stateDiagram-v2\nIdle --> Processing", &theme.accents[..2]),
+            // SUZURI: begin. Flowchart and state nodes share the surface color; upstream
+            // expects accents here. Mindmap nodes keep them.
+            (
+                "flowchart LR\nA --> B",
+                std::slice::from_ref(&theme.surface),
+            ),
+            (
+                "stateDiagram-v2\nIdle --> Processing",
+                std::slice::from_ref(&theme.surface),
+            ),
+            (
+                "mindmap\n  root((Root))\n    First\n    Second",
+                &theme.accents[..2],
+            ),
+            // SUZURI: end
             (
                 "C4Context\nPerson(u, \"Reader\")\nSystem(s, \"Catalog\")\nRel(u, s, \"Reads\")",
                 &theme.accents[..2],

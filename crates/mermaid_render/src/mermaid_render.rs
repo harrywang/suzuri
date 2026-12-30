@@ -116,7 +116,10 @@ impl MermaidTheme {
                 },
             },
             "overrides": [{
-                "families": ["flowchart", "state", "mindmap", "block", "architecture", "kanban"],
+                // SUZURI: only the families Mermaid itself colors. Upstream also colors the nodes
+                // of flowchart, state, block and architecture diagrams by their order in the
+                // source, which in a note reads as if the colors meant something.
+                "families": ["mindmap", "kanban"],
                 "node_ordinal_palette": true,
             }],
         });
@@ -277,12 +280,52 @@ mod tests {
         assert_eq!(accents[0], blue);
         assert_eq!(accents[7], blue);
 
-        let svg = render_to_svg("flowchart TD\n  A --> B", &theme, &svg_renderer())
-            .expect("render failed");
+        let svg = render_to_svg(
+            "mindmap\n  root((Root))\n    First\n    Second",
+            &theme,
+            &svg_renderer(),
+        )
+        .expect("render failed");
         assert!(!svg.contains("fill:#202020"), "got: {svg}");
 
         theme.accents = [gpui::rgb(0x202020).into(); 8];
         assert_eq!(theme.diagram_accents(), theme.accents);
+    }
+
+    #[test]
+    fn suzuri_flowchart_nodes_share_one_fill_unless_styled() {
+        let theme = MermaidTheme::default();
+        let node_fills = |source: &str| -> Vec<String> {
+            let svg = render_to_svg(source, &theme, &svg_renderer()).expect("render failed");
+            let document = usvg::roxmltree::Document::parse(&svg).expect("invalid SVG");
+            document
+                .descendants()
+                .filter(|node| {
+                    node.has_tag_name("rect")
+                        && node
+                            .attribute("class")
+                            .is_some_and(|class| class.contains("label-container"))
+                })
+                .map(|node| {
+                    let style = node.attribute("style").unwrap_or_default();
+                    style
+                        .split(';')
+                        .filter_map(|entry| entry.split_once(':'))
+                        .find(|(property, _)| property.trim() == "fill")
+                        .map(|(_, fill)| fill.trim().to_lowercase())
+                        .unwrap_or_default()
+                })
+                .collect()
+        };
+
+        let source = "flowchart TD\n  A --> B --> C";
+        let fills = node_fills(source);
+        assert_eq!(fills.len(), 3);
+        assert!(fills.iter().all(|fill| *fill == fills[0]), "{fills:?}");
+
+        let styled = node_fills(&format!("{source}\n  style B fill:#abcdef"));
+        assert!(styled[1].contains("#abcdef"), "{styled:?}");
+        assert_eq!((&styled[0], &styled[2]), (&fills[0], &fills[2]));
     }
     // SUZURI: end
 }
