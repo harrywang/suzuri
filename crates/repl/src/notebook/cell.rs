@@ -7,7 +7,7 @@ use gpui::{
     App, Entity, EventEmitter, Focusable, Hsla, InteractiveElement, RetainAllImageCache,
     StatefulInteractiveElement, Task, prelude::*,
 };
-use jupyter_protocol::{JupyterMessage, JupyterMessageContent, Stdio};
+use jupyter_protocol::{JupyterMessage, JupyterMessageContent, ReplyStatus, Stdio};
 use language::{Buffer, Language, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use nbformat::v4::{CellId, CellMetadata, CellType};
@@ -749,6 +749,8 @@ pub struct CodeCell {
     _reparse_task: Task<()>,
     execution_start_time: Option<Instant>,
     execution_duration: Option<Duration>,
+    // SUZURI: whether the last run ended in an error.
+    execution_failed: bool,
     is_executing: bool,
 }
 
@@ -833,6 +835,7 @@ impl CodeCell {
             cell_position: None,
             execution_start_time: None,
             execution_duration: None,
+            execution_failed: false,
             is_executing: false,
             _language_task: language_task,
             _reparse_task: reparse_task,
@@ -1012,9 +1015,15 @@ impl CodeCell {
                     .and_then(|v| v.as_i64())
                     .map(|v| v as i32);
             }
-            JupyterMessageContent::ExecuteReply(_) => {
-                self.finish_execution();
-            }
+            // SUZURI: a cell that failed is not shown as having succeeded, and one the
+            // kernel skipped, because a cell before it failed, not as having run.
+            JupyterMessageContent::ExecuteReply(reply) => match reply.status {
+                ReplyStatus::Aborted => self.stop_execution(),
+                ReplyStatus::Ok | ReplyStatus::Error => {
+                    self.execution_failed = matches!(reply.status, ReplyStatus::Error);
+                    self.finish_execution();
+                }
+            },
             JupyterMessageContent::ErrorOutput(error) => {
                 self.outputs.push(CellOutput {
                     view: Output::ErrorOutput(ErrorView {
@@ -1275,6 +1284,12 @@ impl Render for CodeCell {
                 |this| {
                     let execution_time_label = self.execution_duration.map(Self::format_duration);
                     let is_executing = self.is_executing;
+                    // SUZURI: see `execution_failed`.
+                    let (status_icon, status_color) = if self.execution_failed {
+                        (IconName::XCircle, Color::Error)
+                    } else {
+                        (IconName::Check, Color::Success)
+                    };
                     this.child(
                         h_flex()
                             .w_full()
@@ -1324,9 +1339,9 @@ impl Render for CodeCell {
                                                         .gap_1()
                                                         .items_center()
                                                         .child(
-                                                            Icon::new(IconName::Check)
+                                                            Icon::new(status_icon)
                                                                 .size(IconSize::XSmall)
-                                                                .color(Color::Success),
+                                                                .color(status_color),
                                                         )
                                                         .child(
                                                             div()
@@ -1862,5 +1877,43 @@ mod tests {
         cell.read_with(cx, |cell, cx| {
             assert_layer_languages(&cell.editor, &["Markdown", "Markdown-Inline"], cx)
         });
+    }
+
+    #[gpui::test]
+    async fn suzuri_only_a_cell_that_succeeded_is_shown_as_such(cx: &mut TestAppContext) {
+        init_test(cx);
+        let languages = Arc::new(LanguageRegistry::test(cx.executor()));
+        let cx = cx.add_empty_window();
+        let cell = cx.update(|window, cx| {
+            Cell::load(
+                &code_cell(Vec::new()),
+                &languages,
+                Task::ready(None).shared(),
+                window,
+                cx,
+            )
+        });
+        let Cell::Code(cell) = cell else {
+            panic!("expected a code cell");
+        };
+        // The status a run ends with, whether it counts as a run, and as a failed one.
+        for (status, has_duration, failed) in [
+            (ReplyStatus::Error, true, true),
+            (ReplyStatus::Ok, true, false),
+            (ReplyStatus::Aborted, false, false),
+        ] {
+            let reply: JupyterMessage = jupyter_protocol::ExecuteReply {
+                status,
+                ..Default::default()
+            }
+            .into();
+            cell.update_in(cx, |cell, window, cx| {
+                cell.start_execution();
+                cell.handle_message(&reply, window, cx);
+                assert!(!cell.is_executing());
+                assert_eq!(cell.execution_duration().is_some(), has_duration);
+                assert_eq!(cell.execution_failed, failed);
+            });
+        }
     }
 }
