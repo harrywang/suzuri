@@ -35,6 +35,8 @@ mod disk_sync;
 mod cell_history;
 // SUZURI: reporting edits to autosave, and failed saves.
 mod autosave;
+// SUZURI: cells waiting for a kernel, and the "…" menu.
+mod run_control;
 // SUZURI: File → New Notebook.
 mod new_notebook;
 
@@ -127,6 +129,7 @@ pub struct NotebookEditor {
     cell_history: cell_history::CellHistory,
     watched_cells: autosave::WatchedCells,
     output_save: Option<Task<()>>,
+    cells_awaiting_kernel: run_control::CellsAwaitingKernel,
     // SUZURI: end
 }
 
@@ -256,6 +259,7 @@ impl NotebookEditor {
             cell_history: Default::default(),
             watched_cells: Default::default(),
             output_save: None,
+            cells_awaiting_kernel: Default::default(),
         };
         editor.watch_buffer(window, cx);
         editor.watch_edits(cx);
@@ -660,9 +664,12 @@ impl NotebookEditor {
             kernel.force_shutdown(window, cx).detach();
         }
 
-        self.execution_requests.clear();
+        // SUZURI: see `run_control`.
+        self.stop_running_cells(cx);
 
         self.launch_kernel_with_spec(spec, window, cx);
+        // SUZURI: see `run_control`.
+        self.run_cells_awaiting_kernel(window, cx);
     }
 
     fn restart_kernel(&mut self, _: &RestartKernel, window: &mut Window, cx: &mut Context<Self>) {
@@ -671,6 +678,8 @@ impl NotebookEditor {
                 kernel.force_shutdown(window, cx).detach();
             }
 
+            // SUZURI: see `run_control`.
+            self.stop_running_cells(cx);
             self.kernel = Kernel::Restarting;
             cx.notify();
 
@@ -710,6 +719,8 @@ impl NotebookEditor {
 
     fn execute_cell(&mut self, cell_id: CellId, window: &mut Window, cx: &mut Context<Self>) {
         if self.prompt_for_kernel(window, cx) {
+            // SUZURI: see `run_control`.
+            self.cells_awaiting_kernel.add(cell_id);
             return;
         }
 
@@ -785,7 +796,10 @@ impl NotebookEditor {
             Kernel::ShuttingDown | Kernel::Shutdown if self.kernel_specification.is_none() => {
                 // Reached by a cell queued while environments were still being
                 // discovered, which has already started executing.
-                self.prompt_for_kernel(window, cx);
+                // SUZURI: see `run_control`.
+                if self.prompt_for_kernel(window, cx) {
+                    self.cells_awaiting_kernel.add(cell_id.clone());
+                }
                 "no kernel is selected: choose one from the kernel menu".to_string()
             }
             Kernel::ShuttingDown | Kernel::Shutdown => "the kernel is shut down".to_string(),
@@ -1424,8 +1438,8 @@ impl NotebookEditor {
                     .gap(DynamicSpacing::Base08.rems(cx))
                     .items_center()
                     .child(
-                        Self::render_notebook_control("more-menu", IconName::Ellipsis, window, cx)
-                            .tooltip(move |window, cx| (Tooltip::text("More options"))(window, cx)),
+                        // SUZURI: see `run_control`.
+                        self.render_more_menu(window, cx),
                     )
                     .child(Self::button_group(window, cx).child({
                         let kernel_status = self.kernel.status();
@@ -1567,7 +1581,12 @@ impl NotebookEditor {
                 // appear until the tab was reopened. Rescan whenever the picker opens.
                 .on_open(Rc::new({
                     let project = self.project.clone();
-                    move |_window, cx| Self::refresh_kernelspecs(&project, worktree_id, cx)
+                    // SUZURI: `cells_awaiting_kernel`; see `run_control`.
+                    let cells_awaiting_kernel = self.cells_awaiting_kernel.clone();
+                    move |_window, cx| {
+                        cells_awaiting_kernel.clear();
+                        Self::refresh_kernelspecs(&project, worktree_id, cx)
+                    }
                 })),
             )
             .child(
@@ -2259,7 +2278,15 @@ fn default_kernel_specification(
 impl KernelSession for NotebookEditor {
     fn route(&mut self, message: &JupyterMessage, window: &mut Window, cx: &mut Context<Self>) {
         // Handle kernel status updates (these are broadcast to all)
-        if let JupyterMessageContent::Status(status) = &message.content {
+        // SUZURI: a kernel says it is starting once, and then nothing until it is sent a
+        // request. By the time that is read the kernel is connected and ready, so taking
+        // it at its word left the notebook on "Starting" until a cell was run.
+        if let JupyterMessageContent::Status(status) = &message.content
+            && !matches!(
+                status.execution_state,
+                jupyter_protocol::ExecutionState::Starting
+            )
+        {
             self.kernel.set_execution_state(&status.execution_state);
             cx.notify();
         }
@@ -2933,6 +2960,23 @@ mod tests {
             killed.load(Ordering::SeqCst),
             "quitting the app must shut the notebook's kernel down"
         );
+    }
+
+    /// SUZURI: `starting` can be read after the kernel is connected, and nothing follows
+    /// it until a cell is run.
+    #[gpui::test]
+    async fn suzuri_late_starting_message_leaves_the_kernel_ready(cx: &mut TestAppContext) {
+        let (editor, cx) = notebook_with_missing_interpreter(cx).await;
+        let kernel = FakeRunningKernel::new(Arc::new(AtomicBool::new(false)));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.kernel = Kernel::RunningKernel(Box::new(kernel));
+            let starting: JupyterMessage = jupyter_protocol::Status::starting().into();
+            editor.route(&starting, window, cx);
+            assert!(matches!(editor.kernel.status(), KernelStatus::Idle));
+            let busy: JupyterMessage = jupyter_protocol::Status::busy().into();
+            editor.route(&busy, window, cx);
+            assert!(matches!(editor.kernel.status(), KernelStatus::Busy));
+        });
     }
 
     /// Opening a notebook as a single file (its own worktree) leaves the

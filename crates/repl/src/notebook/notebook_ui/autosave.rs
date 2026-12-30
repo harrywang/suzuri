@@ -157,7 +157,7 @@ pub(super) fn replace_contents(buffer: &mut Buffer, contents: &str, cx: &mut Con
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::disk_sync::tests::{edit_cell, notebook_json, sources};
     use super::*;
     use crate::notebook::CodeCell;
@@ -172,7 +172,7 @@ mod tests {
     const DELAY: Duration = Duration::from_millis(1000);
 
     /// Opens a notebook in a workspace, which is what autosaves it.
-    async fn open_in_workspace(
+    pub(in crate::notebook::notebook_ui) async fn open_in_workspace(
         contents: String,
         cx: &mut TestAppContext,
     ) -> (

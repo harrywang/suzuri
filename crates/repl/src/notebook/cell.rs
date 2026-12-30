@@ -912,6 +912,13 @@ impl CodeCell {
         self.is_executing = false;
     }
 
+    /// SUZURI: ends a run that will get no reply, so without a duration, which would show
+    /// it as having succeeded.
+    pub fn stop_execution(&mut self) {
+        self.execution_start_time = None;
+        self.is_executing = false;
+    }
+
     pub fn is_executing(&self) -> bool {
         self.is_executing
     }
