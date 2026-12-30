@@ -2,6 +2,7 @@
 mod outputs;
 mod stream_text;
 mod text_output;
+mod wide_table;
 
 use outputs::CellOutput;
 // SUZURI: end

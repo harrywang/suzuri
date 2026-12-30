@@ -8,6 +8,7 @@ use settings::Settings as _;
 use ui::prelude::*;
 
 use super::text_output::{TextOutput, TextOutputEvent};
+use super::wide_table::scroll_wide_tables;
 use super::{CellEvent, CodeCell, KERNEL_ERROR_NAME, KERNEL_ERROR_VALUE};
 use crate::outputs::{Output, plain, rank_mime_type};
 use crate::repl_settings::ReplSettings;
@@ -100,6 +101,14 @@ impl OutputView {
                     0 => None,
                     lines => Some(window.line_height() * lines as f32),
                 };
+                let mut content = output.content(window, cx);
+                if let (Output::Markdown { content: view, .. }, Some(element)) =
+                    (output, content.take())
+                {
+                    let source = view.read(cx).source(cx);
+                    let id = ("table", view.entity_id());
+                    content = Some(scroll_wide_tables(id, source, element, window, cx));
+                }
                 Some(
                     div()
                         .id(("rich-output", index))
@@ -110,7 +119,7 @@ impl OutputView {
                         .when_some(max_height, |this, max_height| {
                             this.max_h(max_height).overflow_y_scroll()
                         })
-                        .children(output.content(window, cx))
+                        .children(content)
                         .into_any_element(),
                 )
             }
@@ -320,7 +329,7 @@ impl CodeCell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Bounds, TestAppContext, VisualTestContext};
     use jupyter_protocol::{ClearOutput, StreamContent, Transient};
     use serde_json::json;
     use settings::SettingsStore;
@@ -455,5 +464,90 @@ mod tests {
         let before = saved(&cell, cx);
         assert_eq!(before[0]["text"], json!(["\r1/2\r2/2\n"]));
         assert_eq!(before[1], outputs[1]);
+    }
+
+    struct TableHost(OutputView, Pixels);
+
+    impl Render for TableHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(self.1).children(self.0.render(0, window, cx))
+        }
+    }
+
+    /// Draws a data frame as pandas sends it, in a window of this width, and returns the
+    /// bounds of the output, of its table, and of the cells in the first row of data.
+    fn draw_table(
+        width: f32,
+        header: &[&str],
+        row: &[&str],
+        cx: &mut VisualTestContext,
+    ) -> (Bounds<Pixels>, Vec<Bounds<Pixels>>) {
+        let cells = |tag: &str, texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| format!("<{tag}>{text}</{tag}>"))
+                .collect::<String>()
+        };
+        let html = format!(
+            "<div><style scoped>.dataframe {{}}</style><table class=\"dataframe\"><thead><tr>{}</tr></thead><tbody><tr>{}</tr></tbody></table></div>",
+            cells("th", header),
+            cells("td", row),
+        );
+        let output = cx.update(|window, cx| {
+            Output::new(
+                &Media::new(vec![
+                    MediaType::Html(html),
+                    MediaType::Plain("plain".into()),
+                ]),
+                None,
+                window,
+                cx,
+            )
+        });
+        let view = cx.new(|_| TableHost(OutputView::Rich(output), px(width)));
+        let space = gpui::size(px(width), px(600.));
+        cx.simulate_resize(space);
+        // Once to parse the table, and once to draw it.
+        for _ in 0..2 {
+            cx.run_until_parked();
+            let view = view.clone();
+            cx.draw(gpui::Point::default(), space, move |_, _| div().child(view));
+        }
+        let table = cx.debug_bounds("markdown_table").unwrap();
+        let cells = (0..row.len())
+            .map(|column| {
+                let selector = format!("markdown_table_cell_0_{column}");
+                cx.debug_bounds(Box::leak(selector.into_boxed_str()))
+                    .unwrap()
+            })
+            .collect();
+        (table, cells)
+    }
+
+    #[gpui::test]
+    fn suzuri_wide_tables_scroll_instead_of_breaking_words(cx: &mut TestAppContext) {
+        let (_, cx) = open(json!([]), cx);
+        let numbers = (0..40)
+            .map(|column| (column * 1_000_003).to_string())
+            .collect::<Vec<_>>();
+        let numbers = numbers.iter().map(String::as_str).collect::<Vec<_>>();
+
+        let (small, cells) = draw_table(800., &["", "a", "b"], &["0", "1", "2"], cx);
+        let one_line = cells[0].size.height;
+        assert!(
+            small.size.width < px(400.),
+            "a small table is not stretched"
+        );
+
+        let (wide, cells) = draw_table(800., &numbers, &numbers, cx);
+        assert_eq!(cells[39].size.height, one_line, "numbers are not broken");
+        assert!(wide.size.width > px(800.));
+        assert!(cells[39].right() <= wide.right());
+
+        // Sentences still wrap to fit, but not inside a word.
+        let sentence = "several words that wrap ".repeat(10);
+        let (prose, cells) = draw_table(800., &["", "a", "b"], &["1000003", &sentence, "x"], cx);
+        assert!(prose.size.width <= px(800.));
+        assert!(cells[1].size.height > one_line);
     }
 }

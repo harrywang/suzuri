@@ -14,6 +14,11 @@ impl MarkdownView {
 
         Self { markdown }
     }
+
+    // SUZURI: read by `notebook/cell/wide_table.rs`.
+    pub(crate) fn source(&self, cx: &App) -> gpui::SharedString {
+        self.markdown.read(cx).source().clone()
+    }
 }
 
 impl OutputContent for MarkdownView {

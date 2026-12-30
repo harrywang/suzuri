@@ -407,7 +407,11 @@ cursor movement, applied to the saved text too) and `cell/text_output.rs` (text 
 read-only editor, boxed above 30 lines or `repl.output_max_height_lines`). Upstream's
 `TerminalOutput` keeps 32 lines and lays them all out on every frame, 36 ms at 10,000
 lines, so do not go back to it in a merge; it still serves the inline REPL. An output read
-from a file is saved as it was until something is printed to it.
+from a file is saved as it was until something is printed to it. Tables (data frames) get
+the width at which no word is broken and scroll sideways, in `cell/wide_table.rs`: the
+`markdown` crate shrinks a table to fit, down to one digit per line.
+`suzuri_wide_tables_scroll_instead_of_breaking_words` fails if GPUI or that crate changes
+how a table's width is shared among its columns.
 
 **Notebook UX is built in the fork (permanent).** Upstream's notebook editor moves
 slowly, so Suzuri fills its gaps itself instead of waiting on Zed (#236): the logic
