@@ -33,6 +33,8 @@ use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
 mod disk_sync;
 // SUZURI: undo and redo for moving, inserting and deleting cells.
 mod cell_history;
+// SUZURI: reporting edits to autosave, and failed saves.
+mod autosave;
 // SUZURI: File → New Notebook.
 mod new_notebook;
 
@@ -123,6 +125,8 @@ pub struct NotebookEditor {
     // SUZURI: begin. See `disk_sync`.
     synced_contents: disk_sync::SyncedContents,
     cell_history: cell_history::CellHistory,
+    watched_cells: autosave::WatchedCells,
+    output_save: Option<Task<()>>,
     // SUZURI: end
 }
 
@@ -250,8 +254,11 @@ impl NotebookEditor {
             // SUZURI: begin. See `disk_sync`.
             synced_contents: disk_sync::SyncedContents::new(notebook_item.read(cx)),
             cell_history: Default::default(),
+            watched_cells: Default::default(),
+            output_save: None,
         };
         editor.watch_buffer(window, cx);
+        editor.watch_edits(cx);
         // SUZURI: end
         editor.launch_default_kernel(window, cx);
         editor.refresh_language(cx);
@@ -394,14 +401,17 @@ impl NotebookEditor {
         self.mark_as_saved(cx);
 
         cx.spawn(async move |this, cx| {
-            let json =
-                serde_json::to_string_pretty(&notebook).context("Failed to serialize notebook")?;
+            // SUZURI: written as Jupyter writes it; see `autosave`.
+            let json = autosave::to_json(&notebook).context("Failed to serialize notebook")?;
             let buffer = project
                 .update(cx, |project, cx| project.open_buffer(project_path, cx))
                 .await?;
-            buffer.update(cx, |buffer, cx| buffer.set_text(json, cx));
-            // SUZURI: begin. Keeps the notebook's own save from reading as a change on
-            // disk. The save goes on if the notebook was closed meanwhile.
+            // SUZURI: begin. Replaces only what changed (see `autosave`), and keeps the
+            // notebook's own save from reading as a change on disk. The save goes on if the
+            // notebook was closed meanwhile.
+            buffer.update(cx, |buffer, cx| {
+                autosave::replace_contents(buffer, &json, cx)
+            });
             this.update(cx, |this, cx| this.did_write_buffer(cx)).ok();
             // SUZURI: end
 
@@ -817,8 +827,8 @@ impl NotebookEditor {
                 });
             }
         }
-        // SUZURI: see `disk_sync`.
-        self.outputs_changed(cx);
+        // SUZURI: see `autosave`.
+        self.outputs_changed(false, cx);
         cx.notify();
     }
 
@@ -1976,7 +1986,12 @@ impl project::ProjectItem for NotebookItem {
         }
     }
 
-    fn entry_id(&self, _: &App) -> Option<ProjectEntryId> {
+    fn entry_id(&self, cx: &App) -> Option<ProjectEntryId> {
+        // SUZURI: a deleted file has no entry, which keeps autosave from bringing it back.
+        let file = self.buffer.read(cx).file();
+        if file.is_some_and(|file| file.disk_state().is_deleted()) {
+            return None;
+        }
         Some(self.id)
     }
 
@@ -2021,7 +2036,8 @@ impl NotebookItem {
 
 impl EventEmitter<()> for NotebookItem {}
 
-impl EventEmitter<()> for NotebookEditor {}
+// SUZURI: see `autosave`.
+impl EventEmitter<autosave::NotebookEditorEvent> for NotebookEditor {}
 
 // pub struct NotebookControls {
 //     pane_focused: bool,
@@ -2069,7 +2085,8 @@ impl EventEmitter<()> for NotebookEditor {}
 // }
 
 impl Item for NotebookEditor {
-    type Event = ();
+    // SUZURI: see `autosave`.
+    type Event = autosave::NotebookEditorEvent;
 
     fn can_split(&self) -> bool {
         true
@@ -2158,7 +2175,9 @@ impl Item for NotebookEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        self.save_impl(SaveDestination::CurrentPath, project, cx)
+        // SUZURI: `track_save`; see `autosave`.
+        let save = self.save_impl(SaveDestination::CurrentPath, project, cx);
+        self.track_save(save, cx)
     }
 
     fn save_as(
@@ -2168,7 +2187,9 @@ impl Item for NotebookEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        self.save_impl(SaveDestination::NewPath(path), project, cx)
+        // SUZURI: `track_save`; see `autosave`.
+        let save = self.save_impl(SaveDestination::NewPath(path), project, cx);
+        self.track_save(save, cx)
     }
 
     fn reload(
@@ -2187,8 +2208,11 @@ impl Item for NotebookEditor {
         self.is_out_of_sync(cx)
     }
 
-    fn to_item_events(_: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
+    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
         f(ItemEvent::UpdateTab);
+        if let autosave::NotebookEditorEvent::Edited = event {
+            f(ItemEvent::Edit);
+        }
     }
     // SUZURI: end
 
@@ -2261,8 +2285,9 @@ impl KernelSession for NotebookEditor {
                     cell.update(cx, |cell, cx| {
                         cell.handle_message(message, window, cx);
                     });
-                    // SUZURI: see `disk_sync`.
-                    self.outputs_changed(cx);
+                    // SUZURI: see `autosave`.
+                    let still_running = cell.read(cx).is_executing();
+                    self.outputs_changed(still_running, cx);
                 }
             }
         }

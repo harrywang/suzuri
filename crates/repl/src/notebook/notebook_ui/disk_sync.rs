@@ -6,6 +6,7 @@
 //! the notebook watches the buffer: a notebook without edits follows the file, and
 //! one with edits reports a conflict, which stops autosave and makes a save ask.
 
+use super::autosave::NotebookEditorEvent;
 use super::*;
 use collections::HashSet;
 use gpui::Window;
@@ -19,6 +20,8 @@ pub(super) struct SyncedContents {
     kernel_name: Option<String>,
     /// Whether cells were run or cleared since.
     pub(super) outputs_changed: bool,
+    /// Whether the last save did not reach the disk.
+    pub(super) save_failed: bool,
 }
 
 struct SyncedCell {
@@ -33,6 +36,7 @@ impl SyncedContents {
             version: item.synced_version.clone(),
             kernel_name: kernel_name(&item.notebook),
             outputs_changed: false,
+            save_failed: false,
             cells: item
                 .notebook
                 .cells
@@ -98,7 +102,9 @@ impl NotebookEditor {
         match event {
             BufferEvent::Reloaded | BufferEvent::Saved => {
                 // Unsaved outputs are no reason to ask: they survive the reload.
-                let has_edits = self.has_structural_changes() || self.has_content_changes(cx);
+                let has_edits = self.has_structural_changes()
+                    || self.has_content_changes(cx)
+                    || self.synced_contents.save_failed;
                 if self.is_out_of_sync(cx) && !has_edits {
                     // A file caught halfway through being written does not parse.
                     // The notebook stays in conflict until a later write does.
@@ -108,7 +114,7 @@ impl NotebookEditor {
             BufferEvent::FileHandleChanged => {}
             _ => return,
         }
-        cx.emit(());
+        cx.emit(NotebookEditorEvent::Updated);
         cx.notify();
     }
 
@@ -118,16 +124,11 @@ impl NotebookEditor {
         buffer.has_conflict() || buffer.has_edits_since(&self.synced_contents.version)
     }
 
-    pub(super) fn outputs_changed(&mut self, cx: &mut Context<Self>) {
-        if !std::mem::replace(&mut self.synced_contents.outputs_changed, true) {
-            cx.emit(());
-        }
-    }
-
     /// Whether running the notebook produced something the file lacks: outputs, or
     /// the choice of kernel.
     pub(super) fn has_unsaved_run(&self, cx: &App) -> bool {
         self.synced_contents.outputs_changed
+            || self.synced_contents.save_failed
             || kernel_name(&self.notebook_item.read(cx).notebook)
                 != self.synced_contents.kernel_name
     }
@@ -168,7 +169,7 @@ impl NotebookEditor {
                 // Failing here would leave a notebook whose file is broken with no
                 // way to close it except overwriting the file.
                 this.load_buffer_contents(window, cx).log_err();
-                cx.emit(());
+                cx.emit(NotebookEditorEvent::Updated);
             })
         })
     }
@@ -245,6 +246,7 @@ impl NotebookEditor {
             cells: synced_cells,
             kernel_name: kernel_name(&notebook),
             outputs_changed: self.synced_contents.outputs_changed,
+            save_failed: false,
         };
 
         let index_of = |id: Option<CellId>| {
@@ -505,7 +507,7 @@ pub(in crate::notebook::notebook_ui) mod tests {
     async fn test_unsaved_outputs_are_dirty_and_survive_a_reload(cx: &mut TestAppContext) {
         let (fs, _, notebook, cx) = open_notebook(notebook_json(&["one", "two"], true), cx).await;
         let run_cell = cell_editor(&notebook, 0, cx);
-        notebook.update(cx, |notebook, cx| notebook.outputs_changed(cx));
+        notebook.update(cx, |notebook, cx| notebook.outputs_changed(false, cx));
         assert_eq!(state(&notebook, cx), (true, false));
 
         write_as_agent(&fs, &notebook_json(&["one", "agent"], true), cx).await;

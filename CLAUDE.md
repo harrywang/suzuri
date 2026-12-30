@@ -386,6 +386,16 @@ concealment drawn as a space, `MarkerSet::soft_breaks`), so a hard-wrapped noteb
 reflows as it does in Jupyter; the source is never rewritten, and the lines return while
 the cell is being edited. Notes do not do this.
 
+**Notebooks autosave and are written as Jupyter writes them (permanent).** Upstream's
+editor never emits `ItemEvent::Edit`, so autosave never ran for a notebook.
+`notebook_ui/autosave.rs` emits it, marks a failed save as unsaved, and serializes with
+sorted keys and one-space indentation. Without the fixed key order a chart's formats
+come out shuffled at every save, which rewrites the whole file and keeps the old text in
+the buffer's history, tens of megabytes per save for a notebook with images. For the
+same reason a running cell's outputs are saved every 30 seconds, not at every pause.
+[zed#68371](https://github.com/zed-industries/zed/pull/68371) proposes autosave upstream;
+if a merge brings it in, keep `to_json`, `replace_contents` and `track_save`.
+
 **Notebook UX is built in the fork (permanent).** Upstream's notebook editor moves
 slowly, so Suzuri fills its gaps itself instead of waiting on Zed (#236): the logic
 goes in fork-owned modules beside `notebook_ui.rs` (as `notebook_ui/disk_sync.rs`
