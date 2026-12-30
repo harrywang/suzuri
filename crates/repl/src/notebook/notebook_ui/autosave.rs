@@ -4,6 +4,12 @@
 use super::*;
 use gpui::{EntityId, Subscription};
 use language::Buffer;
+use std::time::Duration;
+
+/// How often a running cell's outputs are saved. The notebook's buffer keeps the text
+/// every save replaces, so a chart redrawn many times a second would cost over a
+/// hundred megabytes a minute if each pause of a second saved it.
+const RUNNING_OUTPUT_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub enum NotebookEditorEvent {
     /// The notebook's tab may look different.
@@ -54,6 +60,31 @@ impl NotebookEditor {
                 (id, subscription)
             })
             .collect();
+    }
+
+    /// Reports outputs that the file lacks: at once when their cell is done, and every
+    /// `RUNNING_OUTPUT_SAVE_INTERVAL` until then.
+    pub(super) fn outputs_changed(&mut self, still_running: bool, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.synced_contents.outputs_changed, true) {
+            cx.emit(NotebookEditorEvent::Updated);
+        }
+        if !still_running {
+            self.output_save = None;
+            cx.emit(NotebookEditorEvent::Edited);
+        } else if self.output_save.is_none() {
+            self.output_save = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(RUNNING_OUTPUT_SAVE_INTERVAL)
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.output_save = None;
+                    if this.synced_contents.outputs_changed {
+                        cx.emit(NotebookEditorEvent::Edited);
+                    }
+                })
+                .ok();
+            }));
+        }
     }
 
     /// `save_impl` marks the notebook as saved before it writes, so that edits made
@@ -127,13 +158,13 @@ pub(super) fn replace_contents(buffer: &mut Buffer, contents: &str, cx: &mut Con
 
 #[cfg(test)]
 mod tests {
-    use super::super::disk_sync::tests::{edit_cell, notebook_json};
+    use super::super::disk_sync::tests::{edit_cell, notebook_json, sources};
     use super::*;
+    use crate::notebook::CodeCell;
     use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
     use project::{FakeFs, Fs as _, RemoveOptions};
     use serde_json::json;
     use settings::{AutosaveSetting, SettingsStore};
-    use std::time::Duration;
     use util::{path, rel_path::rel_path};
     use workspace::MultiWorkspace;
 
@@ -255,30 +286,60 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_outputs_are_autosaved_while_a_cell_keeps_running(cx: &mut TestAppContext) {
+    async fn test_outputs_are_autosaved_while_a_cell_runs_and_when_it_ends(
+        cx: &mut TestAppContext,
+    ) {
         let (fs, _, notebook, cx) = open_in_workspace(notebook_json(&["one"], true), cx).await;
+        let with_cell =
+            |cx: &mut VisualTestContext,
+             change: &dyn Fn(&mut CodeCell, &mut Window, &mut Context<CodeCell>)| {
+                notebook.update_in(cx, |notebook, window, cx| {
+                    let Some(Cell::Code(cell)) = notebook.cell_map.get(&notebook.cell_order[0])
+                    else {
+                        panic!("expected a code cell");
+                    };
+                    let still_running = cell.update(cx, |cell, cx| {
+                        change(cell, window, cx);
+                        cell.is_executing()
+                    });
+                    notebook.outputs_changed(still_running, cx);
+                });
+            };
         let print = |text: &str, cx: &mut VisualTestContext| {
             let message: JupyterMessage = jupyter_protocol::StreamContent::stdout(text).into();
-            notebook.update_in(cx, |notebook, window, cx| {
-                let Some(Cell::Code(cell)) = notebook.cell_map.get(&notebook.cell_order[0]) else {
-                    panic!("expected a code cell");
-                };
-                cell.update(cx, |cell, cx| cell.handle_message(&message, window, cx));
-                notebook.outputs_changed(cx);
+            with_cell(cx, &|cell, window, cx| {
+                cell.handle_message(&message, window, cx)
             });
         };
+        with_cell(cx, &|cell, _, _| cell.start_execution());
         print("step 1", cx);
-        cx.executor().advance_clock(DELAY / 2);
+        wait_for_autosave(cx);
+        assert!(is_dirty(&notebook, cx));
+        assert!(!on_disk(&fs).contains("step 1"));
         print("step 2", cx);
-        cx.executor().advance_clock(DELAY / 2);
-        cx.run_until_parked();
-        assert!(
-            on_disk(&fs).contains("step 2"),
-            "output that never pauses should still be saved"
-        );
+        cx.executor().advance_clock(RUNNING_OUTPUT_SAVE_INTERVAL);
+        wait_for_autosave(cx);
+        assert!(on_disk(&fs).contains("step 2"));
+
         print("step 3", cx);
+        with_cell(cx, &|cell, _, _| cell.finish_execution());
         wait_for_autosave(cx);
         assert!(on_disk(&fs).contains("step 3"));
+        assert!(!is_dirty(&notebook, cx));
+    }
+
+    #[gpui::test]
+    async fn test_autosave_leaves_a_file_changed_elsewhere_alone(cx: &mut TestAppContext) {
+        let (fs, _, notebook, cx) = open_in_workspace(notebook_json(&["one"], true), cx).await;
+        let theirs = notebook_json(&["theirs"], true);
+        edit_cell(&notebook, 0, "mine", cx);
+        fs.write(Path::new(NOTEBOOK_PATH), theirs.as_bytes())
+            .await
+            .unwrap();
+        wait_for_autosave(cx);
+        assert_eq!(on_disk(&fs), theirs);
+        assert_eq!(sources(&notebook, cx), ["mine"]);
+        assert!(is_dirty(&notebook, cx));
     }
 
     #[gpui::test]
@@ -306,6 +367,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(is_dirty(&notebook, cx));
+
+        // The cells hold what the save lost, so a change on disk must not replace them.
+        fs.write(
+            Path::new(NOTEBOOK_PATH),
+            notebook_json(&["theirs"], true).as_bytes(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(sources(&notebook, cx), ["one"]);
 
         notebook
             .update_in(cx, |notebook, window, cx| {

@@ -124,12 +124,6 @@ impl NotebookEditor {
         buffer.has_conflict() || buffer.has_edits_since(&self.synced_contents.version)
     }
 
-    pub(super) fn outputs_changed(&mut self, cx: &mut Context<Self>) {
-        if !std::mem::replace(&mut self.synced_contents.outputs_changed, true) {
-            cx.emit(NotebookEditorEvent::Edited);
-        }
-    }
-
     /// Whether running the notebook produced something the file lacks: outputs, or
     /// the choice of kernel.
     pub(super) fn has_unsaved_run(&self, cx: &App) -> bool {
@@ -513,7 +507,7 @@ pub(in crate::notebook::notebook_ui) mod tests {
     async fn test_unsaved_outputs_are_dirty_and_survive_a_reload(cx: &mut TestAppContext) {
         let (fs, _, notebook, cx) = open_notebook(notebook_json(&["one", "two"], true), cx).await;
         let run_cell = cell_editor(&notebook, 0, cx);
-        notebook.update(cx, |notebook, cx| notebook.outputs_changed(cx));
+        notebook.update(cx, |notebook, cx| notebook.outputs_changed(false, cx));
         assert_eq!(state(&notebook, cx), (true, false));
 
         write_as_agent(&fs, &notebook_json(&["one", "agent"], true), cx).await;

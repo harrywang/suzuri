@@ -391,7 +391,8 @@ editor never emits `ItemEvent::Edit`, so autosave never ran for a notebook.
 `notebook_ui/autosave.rs` emits it, marks a failed save as unsaved, and serializes with
 sorted keys and one-space indentation. Without the fixed key order a chart's formats
 come out shuffled at every save, which rewrites the whole file and keeps the old text in
-the buffer's history, tens of megabytes per save for a notebook with images.
+the buffer's history, tens of megabytes per save for a notebook with images. For the
+same reason a running cell's outputs are saved every 30 seconds, not at every pause.
 [zed#68371](https://github.com/zed-industries/zed/pull/68371) proposes autosave upstream;
 if a merge brings it in, keep `to_json`, `replace_contents` and `track_save`.
 

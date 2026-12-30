@@ -126,6 +126,7 @@ pub struct NotebookEditor {
     synced_contents: disk_sync::SyncedContents,
     cell_history: cell_history::CellHistory,
     watched_cells: autosave::WatchedCells,
+    output_save: Option<Task<()>>,
     // SUZURI: end
 }
 
@@ -254,6 +255,7 @@ impl NotebookEditor {
             synced_contents: disk_sync::SyncedContents::new(notebook_item.read(cx)),
             cell_history: Default::default(),
             watched_cells: Default::default(),
+            output_save: None,
         };
         editor.watch_buffer(window, cx);
         editor.watch_edits(cx);
@@ -825,8 +827,8 @@ impl NotebookEditor {
                 });
             }
         }
-        // SUZURI: see `disk_sync`.
-        self.outputs_changed(cx);
+        // SUZURI: see `autosave`.
+        self.outputs_changed(false, cx);
         cx.notify();
     }
 
@@ -2283,8 +2285,9 @@ impl KernelSession for NotebookEditor {
                     cell.update(cx, |cell, cx| {
                         cell.handle_message(message, window, cx);
                     });
-                    // SUZURI: see `disk_sync`.
-                    self.outputs_changed(cx);
+                    // SUZURI: see `autosave`.
+                    let still_running = cell.read(cx).is_executing();
+                    self.outputs_changed(still_running, cx);
                 }
             }
         }
