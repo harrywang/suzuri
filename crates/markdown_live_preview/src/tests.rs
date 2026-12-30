@@ -4886,6 +4886,78 @@ async fn test_highlight_marks_conceal(cx: &mut TestAppContext) {
     );
 }
 
+/// Obsidian colors a highlight by the emoji it opens with, and hides the emoji.
+#[gpui::test]
+async fn test_highlight_emoji_picks_the_color(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    cx.set_state(indoc::indoc! {"
+        ˇplain line
+        ==🔴red== ==🟠orange== ==🟢green== ==🔵blue== ==🟣purple==
+        ==🟥red2== ==🟧orange2== ==🟩green2== ==🟦blue2== ==🟪purple2==
+        ==plain== ==🟡yellow== ==🟨yellow2== ==🟤brown== ==late 🔵== ==🔵==
+        ==🟢 spaced== `==🔵code==`
+    "});
+    cx.executor().run_until_parked();
+    pretty_assertions::assert_eq!(
+        cx.display_text(),
+        indoc::indoc! {"
+            plain line
+            red orange green blue purple
+            red2 orange2 green2 blue2 purple2
+            plain yellow yellow2 🟤brown late 🔵 🔵
+            spaced ==🔵code==
+        "}
+    );
+
+    let mut highlighted = |key: usize| {
+        cx.update_editor(|editor, _, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            editor
+                .text_highlights(HighlightKey::MarkdownLivePreview(key), cx)
+                .map(|(_, ranges)| {
+                    ranges
+                        .iter()
+                        .map(|range| snapshot.text_for_range(range.clone()).collect::<String>())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    };
+    for (color, expected) in [
+        vec!["red", "red2"],
+        vec!["orange", "orange2"],
+        vec!["green", "green2", "spaced"],
+        vec!["blue", "blue2"],
+        vec!["purple", "purple2"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(highlighted(COLORED_HIGHLIGHT_BASE + color), expected);
+    }
+    assert_eq!(
+        highlighted(HIGHLIGHT),
+        ["plain", "yellow", "yellow2", "🟤brown", "late 🔵", "🔵"]
+    );
+
+    // The emoji comes back with the rest of the source, so it can be changed.
+    cx.set_state("a ==🔵blˇue== mark\n");
+    cx.executor().run_until_parked();
+    pretty_assertions::assert_eq!(cx.display_text(), "a ==🔵blue== mark\n");
+
+    // A mark that loses its color must not leave the old one behind.
+    cx.set_state("ˇa ==blue== mark\n");
+    cx.executor().run_until_parked();
+    assert!(cx.update_editor(|editor, _, cx| {
+        (0..HIGHLIGHT_COLORS.len()).all(|color| {
+            let key = HighlightKey::MarkdownLivePreview(COLORED_HIGHLIGHT_BASE + color);
+            editor
+                .text_highlights(key, cx)
+                .is_none_or(|(_, ranges)| ranges.is_empty())
+        })
+    }));
+}
+
 #[gpui::test]
 async fn test_tags_are_styled_without_concealment(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;

@@ -1038,6 +1038,8 @@ struct MarkerSet {
     /// Bodies of Obsidian `==highlight==` marks, painted with a highlighter
     /// background once the `==` delimiters are concealed.
     highlights: Vec<Range<Anchor>>,
+    /// `==🔵highlight==` marks, by their color's index in `HIGHLIGHT_COLORS`.
+    colored_highlights: [Vec<Range<Anchor>>; HIGHLIGHT_COLORS.len()],
     /// Obsidian tags (`#tag`, `#area/topic`), styled as chips. Unlike the
     /// other inline constructs a tag has no syntax to hide: the `#` is part
     /// of the tag's name, so it is styled in place rather than concealed.
@@ -1556,7 +1558,37 @@ const HIGHLIGHT: usize = 8;
 const TAG: usize = 9;
 const CITATION_UNKNOWN: usize = 10;
 const CODE: usize = 11;
+/// One key per entry of `HIGHLIGHT_COLORS`, from here up.
+const COLORED_HIGHLIGHT_BASE: usize = 12;
 const HEADING_STYLE_BASE: usize = 100;
+
+/// Obsidian's colored highlights: `==🔵text==` is blue. Each entry is the emoji
+/// that pick a color, and its hue in degrees. Yellow is absent from the hues
+/// because it is the color a plain `==text==` already has.
+const HIGHLIGHT_COLORS: [([char; 2], f32); 5] = [
+    (['🔴', '🟥'], 0.),
+    (['🟠', '🟧'], 28.),
+    (['🟢', '🟩'], 140.),
+    (['🔵', '🟦'], 215.),
+    (['🟣', '🟪'], 275.),
+];
+const YELLOW_HIGHLIGHT_EMOJI: [char; 2] = ['🟡', '🟨'];
+
+/// The color a highlight's leading emoji picks, as an index into
+/// `HIGHLIGHT_COLORS` or `None` for yellow, and how many bytes of `inner` the
+/// emoji and the space after it take up. `None` when `inner` names no color,
+/// or is nothing but the emoji, which concealing would make vanish.
+fn highlight_color(inner: &str) -> Option<(Option<usize>, usize)> {
+    let emoji = inner.chars().next()?;
+    let color = HIGHLIGHT_COLORS
+        .iter()
+        .position(|(emojis, _)| emojis.contains(&emoji));
+    if color.is_none() && !YELLOW_HIGHLIGHT_EMOJI.contains(&emoji) {
+        return None;
+    }
+    let body = inner[emoji.len_utf8()..].trim_start();
+    (!body.is_empty()).then_some((color, inner.len() - body.len()))
+}
 
 /// Emphasis spans get preview-like typography: the plain text color with true
 /// bold/italic styling, overriding the theme's source-mode markup colors
@@ -1743,7 +1775,23 @@ fn apply_emphasis_highlights(
             },
         ),
     ];
-    for (key, ranges, style) in sets {
+    // Suzuri's themes have no orange or purple to derive these from. At this
+    // opacity one set of hues stays readable behind light and dark text alike.
+    let colored_highlights = HIGHLIGHT_COLORS
+        .iter()
+        .enumerate()
+        .map(|(color, (_, degrees))| {
+            (
+                COLORED_HIGHLIGHT_BASE + color,
+                markers.map(|markers| markers.colored_highlights[color].clone()),
+                HighlightStyle {
+                    color: Some(text_color),
+                    background_color: Some(gpui::hsla(degrees / 360., 0.85, 0.55, 0.3)),
+                    ..Default::default()
+                },
+            )
+        });
+    for (key, ranges, style) in sets.into_iter().chain(colored_highlights) {
         match ranges {
             Some(ranges) if !ranges.is_empty() => {
                 editor.highlight_text(HighlightKey::MarkdownLivePreview(key), ranges, style, cx);
@@ -9638,6 +9686,7 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         citation_groups: Vec::new(),
         bare_citations: Vec::new(),
         highlights: Vec::new(),
+        colored_highlights: Default::default(),
         tags: Vec::new(),
         code: Vec::new(),
         bracket_math: Vec::new(),
@@ -9698,6 +9747,7 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         citation_groups,
         bare_citations,
         highlights,
+        colored_highlights,
         tags,
         code,
         ..
@@ -9743,6 +9793,7 @@ fn extract_markers(editor: &Editor, cx: &App) -> Option<MarkerSet> {
         citation_groups,
         bare_citations,
         highlights,
+        colored_highlights,
         tags,
         code,
         soft_breaks,
@@ -9777,6 +9828,7 @@ struct Extraction<'a> {
     citation_groups: Vec<Range<Anchor>>,
     bare_citations: Vec<Range<Anchor>>,
     highlights: Vec<Range<Anchor>>,
+    colored_highlights: [Vec<Range<Anchor>>; HIGHLIGHT_COLORS.len()],
     tags: Vec<Range<Anchor>>,
     /// Inline code content (between the backticks), styled like the
     /// preview's pill: plain text color on a faint background.
@@ -11027,10 +11079,15 @@ impl Extraction<'_> {
                 search_from = close + 2;
 
                 let reveal = start..end;
-                self.hide(start..start + 2, reveal.clone());
+                let (color, emoji_length) = highlight_color(inner).unwrap_or_default();
+                let body_start = start + 2 + emoji_length;
+                self.hide(start..body_start, reveal.clone());
                 self.hide(end - 2..end, reveal);
-                let range = self.anchor_range(start + 2..end - 2);
-                self.highlights.push(range);
+                let range = self.anchor_range(body_start..end - 2);
+                match color {
+                    Some(color) => self.colored_highlights[color].push(range),
+                    None => self.highlights.push(range),
+                }
             }
         }
         self.prose_regions = regions;
