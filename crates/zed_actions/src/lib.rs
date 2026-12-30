@@ -949,6 +949,9 @@ pub mod notebook {
         [
             /// Opens a Jupyter notebook file.
             OpenNotebook,
+            // SUZURI: handled in `repl`, offered by the app and project panel menus.
+            /// Creates a blank Jupyter notebook in the selected folder.
+            NewNotebook,
             /// Runs all cells in the notebook.
             RunAll,
             /// Runs the current cell and stays on it.
