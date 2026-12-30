@@ -22,6 +22,41 @@ pub struct MermaidTheme {
     pub accents: [Hsla; 8],
 }
 
+// SUZURI: begin. macOS substitutes PingFang for Chinese text, and recent versions store its
+// outlines only in Apple's private `hvgl` table. usvg measures such a font but draws nothing,
+// so labels came out blank. GPUI passes the families after the first one it finds to CoreText
+// as preferred fallbacks, so naming a font with ordinary outlines avoids PingFang. It follows
+// `sans-serif` so that it never becomes the font of Latin text.
+const DRAWABLE_CHINESE_FONT: Option<&str> = if cfg!(target_os = "macos") {
+    Some("Hiragino Sans GB")
+} else {
+    None
+};
+
+impl MermaidTheme {
+    pub(crate) fn font_stack(&self) -> String {
+        match DRAWABLE_CHINESE_FONT {
+            Some(font) => format!("{}, sans-serif, {font}", self.font_family),
+            None => self.font_family.clone(),
+        }
+    }
+
+    /// The accents that have a hue. They come from the theme's cursor colors, and Suzuri's
+    /// first cursor is near-black (near-white in the dark theme), which as a node fill reads
+    /// as a solid block. A theme with only gray accents keeps them.
+    fn diagram_accents(&self) -> [Hsla; 8] {
+        const MIN_SATURATION: f32 = 0.1;
+        let mut accents = self
+            .accents
+            .iter()
+            .copied()
+            .filter(|accent| accent.s >= MIN_SATURATION)
+            .cycle();
+        self.accents.map(|accent| accents.next().unwrap_or(accent))
+    }
+}
+// SUZURI: end
+
 impl MermaidTheme {
     fn selection(&self) -> Result<ThemeSelection> {
         let appearance = if self.dark_mode {
@@ -39,12 +74,17 @@ impl MermaidTheme {
                     && name.chars().count() <= 64
                     && !name.chars().any(char::is_control)
             })
-            .take(7)
+            // SUZURI: one fewer than upstream, leaving room for DRAWABLE_CHINESE_FONT.
+            .take(6)
             .collect();
         if fonts.is_empty() {
             fonts.push("system-ui");
         }
         fonts.push("sans-serif");
+        // SUZURI: see DRAWABLE_CHINESE_FONT.
+        fonts.extend(DRAWABLE_CHINESE_FONT);
+        // SUZURI: see `diagram_accents`.
+        let accents = self.diagram_accents();
 
         let document = serde_json::json!({
             "schema_version": 2,
@@ -52,7 +92,7 @@ impl MermaidTheme {
                 "canvas": self.background,
                 "surface": self.surface,
                 "ink": self.text,
-                "accent": self.accents[0],
+                "accent": accents[0],
                 "warn": self.warning,
                 "danger": self.error,
             },
@@ -72,7 +112,7 @@ impl MermaidTheme {
             "form": { "edge_label_bg": "canvas" },
             "appearances": {
                 (appearance.as_str()): {
-                    "data": { "ink": self.accents, "fill": self.accents, "fill_ink": "auto" },
+                    "data": { "ink": accents, "fill": accents, "fill_ink": "auto" },
                 },
             },
             "overrides": [{
@@ -195,4 +235,54 @@ mod tests {
             );
         }
     }
+
+    // SUZURI: begin. Tests for DRAWABLE_CHINESE_FONT and `diagram_accents`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn suzuri_chinese_labels_are_drawn() {
+        let renderer = svg_renderer();
+        for font_family in ["IBM Plex Sans", ".ZedSans", "system-ui"] {
+            let theme = MermaidTheme {
+                font_family: font_family.to_string(),
+                ..MermaidTheme::default()
+            };
+            for source in [
+                "flowchart TD\n  A[学生] --> B",
+                "flowchart TD\n  A -->|学生| B",
+                "sequenceDiagram\n  A->>B: 学生",
+                "classDiagram\n  class 学生",
+            ] {
+                let svg = render_to_svg(source, &theme, &renderer).expect("render failed");
+                assert!(svg.contains("学生"), "label is missing: {svg}");
+                let pixels = |svg: &str| {
+                    let image = renderer
+                        .render_single_frame(svg.as_bytes(), 1.0)
+                        .expect("rasterizing failed");
+                    image.as_bytes(0).expect("image has no frame").to_vec()
+                };
+                assert!(
+                    pixels(&svg) != pixels(&svg.replace("学生", "")),
+                    "the label is not drawn in {font_family}: {source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn suzuri_gray_accents_do_not_fill_nodes() {
+        let mut theme = MermaidTheme::default();
+        let blue = theme.accents[1];
+        theme.accents[0] = gpui::rgb(0x202020).into();
+        let accents = theme.diagram_accents();
+        assert_eq!(accents[0], blue);
+        assert_eq!(accents[7], blue);
+
+        let svg = render_to_svg("flowchart TD\n  A --> B", &theme, &svg_renderer())
+            .expect("render failed");
+        assert!(!svg.contains("fill:#202020"), "got: {svg}");
+
+        theme.accents = [gpui::rgb(0x202020).into(); 8];
+        assert_eq!(theme.diagram_accents(), theme.accents);
+    }
+    // SUZURI: end
 }
