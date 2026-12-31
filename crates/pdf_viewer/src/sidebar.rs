@@ -38,6 +38,37 @@ pub(super) struct SidebarResize {
     viewer_id: EntityId,
 }
 
+#[derive(Clone, Default)]
+struct OutlineSnapshot {
+    collapsed: Vec<Vec<String>>,
+    anchor: Option<(Vec<String>, gpui::Pixels)>,
+}
+
+fn outline_paths(entries: &[PdfOutlineEntry]) -> Vec<Vec<String>> {
+    let mut path = Vec::new();
+    entries
+        .iter()
+        .map(|entry| {
+            path.truncate(entry.depth);
+            path.push(entry.title.clone());
+            path.clone()
+        })
+        .collect()
+}
+
+fn unique_outline_paths(paths: &[Vec<String>]) -> HashMap<Vec<String>, Option<usize>> {
+    // Recompilation changes object IDs and indices. Ambiguous title paths must
+    // not restore a different section's collapsed state or scroll position.
+    let mut unique = HashMap::new();
+    for (index, path) in paths.iter().enumerate() {
+        unique
+            .entry(path.clone())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(index));
+    }
+    unique
+}
+
 #[derive(Default)]
 pub(super) struct PdfSidebar {
     pub(super) open: bool,
@@ -47,6 +78,9 @@ pub(super) struct PdfSidebar {
     outline: Option<Vec<PdfOutlineEntry>>,
     outline_task: Option<Task<()>>,
     outline_error: Option<SharedString>,
+    reload_outline: Option<OutlineSnapshot>,
+    reload_thumbnail: Option<ListOffset>,
+    pub(super) metadata_pending: bool,
     outline_scroll: Option<ListState>,
     visible_outline: Vec<usize>,
     thumbnail_scroll: Option<ListState>,
@@ -67,6 +101,9 @@ impl PdfSidebar {
             mode: self.mode,
             collapsed: self.collapsed.clone(),
             outline: self.outline.clone(),
+            reload_outline: self.reload_outline.clone(),
+            reload_thumbnail: self.reload_thumbnail,
+            metadata_pending: self.metadata_pending,
             ..Self::default()
         }
     }
@@ -78,6 +115,9 @@ impl PdfSidebar {
     }
 
     pub(super) fn clear_document(&mut self, cx: &mut App) {
+        self.reload_outline = None;
+        self.reload_thumbnail = None;
+        self.metadata_pending = false;
         self.stop_thumbnails();
         self.outline_task = None;
         self.outline = None;
@@ -92,6 +132,76 @@ impl PdfSidebar {
         self.outline_scroll = None;
         self.visible_outline.clear();
         self.collapsed.clear();
+    }
+
+    pub(super) fn prepare_reload(&mut self, cx: &mut App) {
+        let outline = if let Some(entries) = self.outline.as_ref() {
+            let paths = outline_paths(entries);
+            let unique = unique_outline_paths(&paths);
+            let collapsed = self
+                .collapsed
+                .iter()
+                .filter_map(|index| {
+                    let path = paths.get(*index)?;
+                    (unique.get(path) == Some(&Some(*index))).then(|| path.clone())
+                })
+                .collect();
+            let anchor = self.outline_scroll.as_ref().and_then(|state| {
+                let offset = state.logical_scroll_top();
+                let index = *self.visible_outline.get(offset.item_ix)?;
+                let path = paths.get(index)?;
+                (unique.get(path) == Some(&Some(index)))
+                    .then(|| (path.clone(), offset.offset_in_item))
+            });
+            Some(OutlineSnapshot { collapsed, anchor })
+        } else {
+            self.reload_outline.take()
+        };
+        let thumbnail = if self.metadata_pending {
+            self.reload_thumbnail.take()
+        } else {
+            self.thumbnail_scroll
+                .as_ref()
+                .map(ListState::logical_scroll_top)
+                .or(self.reload_thumbnail.take())
+        };
+        self.clear_document(cx);
+        self.reload_outline = outline;
+        self.reload_thumbnail = thumbnail;
+        self.metadata_pending = true;
+    }
+
+    fn restore_outline(&mut self, entries: Vec<PdfOutlineEntry>) {
+        if let Some(snapshot) = self.reload_outline.take() {
+            let paths = outline_paths(&entries);
+            let unique = unique_outline_paths(&paths);
+            self.collapsed = snapshot
+                .collapsed
+                .iter()
+                .filter_map(|path| unique.get(path).copied().flatten())
+                .collect();
+            let visible = visible_outline_entries(&entries, &self.collapsed);
+            let state = ListState::new(visible.len(), ListAlignment::Top, px(100.0));
+            if let Some((mut path, offset)) = snapshot.anchor {
+                let mut exact = true;
+                while !path.is_empty() {
+                    if let Some(Some(index)) = unique.get(&path)
+                        && let Some(item_ix) = visible.iter().position(|visible| visible == index)
+                    {
+                        state.scroll_to(ListOffset {
+                            item_ix,
+                            offset_in_item: if exact { offset } else { px(0.0) },
+                        });
+                        break;
+                    }
+                    path.pop();
+                    exact = false;
+                }
+            }
+            self.visible_outline = visible;
+            self.outline_scroll = Some(state);
+        }
+        self.outline = Some(entries);
     }
 
     fn touch_thumbnail(&mut self, page: usize) {
@@ -166,7 +276,7 @@ impl PdfViewer {
                 match result {
                     Ok(outline) => {
                         let empty = outline.is_empty();
-                        this.sidebar.outline = Some(outline);
+                        this.sidebar.restore_outline(outline);
                         if empty {
                             this.set_sidebar_mode(SidebarMode::Thumbnails, cx);
                         }
@@ -191,7 +301,10 @@ impl PdfViewer {
         self.sidebar.open = !self.sidebar.open;
         if !self.sidebar.open {
             self.sidebar.stop_thumbnails();
-        } else if self.sidebar.mode == SidebarMode::Thumbnails {
+        } else if self.sidebar.mode == SidebarMode::Thumbnails
+            && self.sidebar.thumbnail_scroll.is_none()
+            && self.sidebar.reload_thumbnail.is_none()
+        {
             let width = f32::from(self.scroll_handle.bounds().size.width);
             let page = self.current_page(width);
             self.thumbnail_list_state().scroll_to(ListOffset {
@@ -239,7 +352,10 @@ impl PdfViewer {
         }
         self.sidebar.mode = mode;
         self.sidebar.stop_thumbnails();
-        if mode == SidebarMode::Thumbnails {
+        if mode == SidebarMode::Thumbnails
+            && self.sidebar.thumbnail_scroll.is_none()
+            && self.sidebar.reload_thumbnail.is_none()
+        {
             let width = f32::from(self.scroll_handle.bounds().size.width);
             let page = self.current_page(width);
             self.thumbnail_list_state().scroll_to(ListOffset {
@@ -273,13 +389,14 @@ impl PdfViewer {
         let no_outline = self.sidebar.outline.as_ref().is_some_and(Vec::is_empty);
         let viewer_id = cx.entity_id();
         if self.metadata.is_some()
+            && !self.sidebar.metadata_pending
             && self.sidebar.outline.is_none()
             && self.sidebar.outline_task.is_none()
             && self.sidebar.outline_error.is_none()
         {
             self.load_outline(cx);
         }
-        let body = if self.metadata.is_none() {
+        let body = if self.metadata.is_none() || self.sidebar.metadata_pending {
             div()
                 .p_3()
                 .child(Label::new("Loading…").color(Color::Muted))
@@ -555,6 +672,13 @@ impl PdfViewer {
         });
         if state.item_count() != page_count {
             state.reset(page_count);
+        }
+        if !self.sidebar.metadata_pending
+            && page_count > 0
+            && let Some(mut offset) = self.sidebar.reload_thumbnail.take()
+        {
+            offset.item_ix = offset.item_ix.min(page_count - 1);
+            state.scroll_to(offset);
         }
         state.clone()
     }
@@ -896,6 +1020,164 @@ mod tests {
             visible_outline_entries(&entries, &HashSet::from([0, 1])),
             vec![0, 4]
         );
+    }
+
+    #[gpui::test]
+    fn reload_matches_unique_outline_paths_and_falls_back_to_surviving_parents(cx: &mut App) {
+        let entry = |title: &str, depth| PdfOutlineEntry {
+            title: title.into(),
+            depth,
+            target: None,
+        };
+        let mut sidebar = PdfSidebar {
+            outline: Some(vec![
+                entry("A", 0),
+                entry("a", 1),
+                entry("B", 0),
+                entry("b", 1),
+            ]),
+            collapsed: HashSet::from([0]),
+            visible_outline: vec![0, 2, 3],
+            outline_scroll: Some(ListState::new(3, ListAlignment::Top, px(100.0))),
+            ..Default::default()
+        };
+        sidebar
+            .outline_scroll
+            .as_ref()
+            .expect("list")
+            .scroll_to(ListOffset {
+                item_ix: 2,
+                offset_in_item: px(7.0),
+            });
+        sidebar.prepare_reload(cx);
+        sidebar.prepare_reload(cx);
+        let snapshot = sidebar.reload_outline.clone().expect("saved outline");
+        sidebar.restore_outline(vec![
+            entry("New", 0),
+            entry("A", 0),
+            entry("a", 1),
+            entry("B", 0),
+            entry("b", 1),
+        ]);
+        assert_eq!(sidebar.collapsed, HashSet::from([1]));
+        let offset = sidebar
+            .outline_scroll
+            .as_ref()
+            .expect("restored list")
+            .logical_scroll_top();
+        assert_eq!(sidebar.visible_outline.get(offset.item_ix), Some(&4));
+        assert_eq!(offset.offset_in_item, px(7.0));
+        sidebar.reload_outline = Some(snapshot.clone());
+        sidebar.restore_outline(vec![entry("A", 0), entry("a", 1), entry("B", 0)]);
+        let offset = sidebar
+            .outline_scroll
+            .as_ref()
+            .expect("parent list")
+            .logical_scroll_top();
+        assert_eq!(sidebar.visible_outline.get(offset.item_ix), Some(&2));
+        assert_eq!(offset.offset_in_item, px(0.0));
+        sidebar.reload_outline = Some(snapshot);
+        sidebar.restore_outline(vec![
+            entry("A", 0),
+            entry("a", 1),
+            entry("A", 0),
+            entry("B", 0),
+        ]);
+        assert!(
+            sidebar.collapsed.is_empty(),
+            "ambiguous paths must not be restored"
+        );
+    }
+
+    #[gpui::test]
+    async fn reload_restores_both_sidebar_scroll_positions_without_overwriting_later_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let (viewer, cx, _directory) = open_viewer_on(blank_pdf(10), cx).await;
+        let entries: Vec<_> = (0..80)
+            .map(|index| PdfOutlineEntry {
+                title: format!("Section {index}"),
+                depth: 0,
+                target: None,
+            })
+            .collect();
+        viewer.update_in(cx, |this, window, cx| {
+            this.sidebar.outline = Some(entries.clone());
+            this.toggle_sidebar(&ToggleSidebar, window, cx);
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.update(cx, |this, cx| {
+            this.sidebar
+                .outline_scroll
+                .as_ref()
+                .expect("outline list")
+                .scroll_to(ListOffset {
+                    item_ix: 40,
+                    offset_in_item: px(9.0),
+                });
+            this.thumbnail_list_state().scroll_to(ListOffset {
+                item_ix: 4,
+                offset_in_item: px(9.0),
+            });
+            this.reload_document(cx);
+            this.reload_document(cx);
+            this.sidebar.outline_task =
+                Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.update(cx, |this, cx| {
+            this.receive_outline(Task::ready(Ok(entries.clone())), cx)
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.update(cx, |this, cx| {
+            let offset = this
+                .sidebar
+                .outline_scroll
+                .as_ref()
+                .expect("restored outline")
+                .logical_scroll_top();
+            assert_eq!(offset.item_ix, 40);
+            assert_eq!(offset.offset_in_item, px(9.0));
+            this.set_sidebar_mode(SidebarMode::Thumbnails, cx);
+            this.sidebar.thumbnail_pending = Some(0);
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.update(cx, |this, cx| {
+            let offset = this.thumbnail_list_state().logical_scroll_top();
+            assert_eq!(offset.item_ix, 4);
+            assert_eq!(offset.offset_in_item, px(9.0));
+            this.reload_document(cx);
+            this.sidebar.outline_task =
+                Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.update(cx, |this, cx| {
+            this.thumbnail_list_state().scroll_to(ListOffset {
+                item_ix: 2,
+                offset_in_item: px(0.0),
+            });
+            this.receive_outline(Task::ready(Ok(entries)), cx);
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.read_with(cx, |this, _| {
+            assert!(this.sidebar.mode == SidebarMode::Thumbnails);
+            assert_eq!(
+                this.sidebar
+                    .thumbnail_scroll
+                    .as_ref()
+                    .expect("thumbnail list")
+                    .logical_scroll_top()
+                    .item_ix,
+                2
+            );
+        });
+        viewer.update(cx, |this, _| {
+            this.sidebar.reload_thumbnail = Some(ListOffset {
+                item_ix: 90,
+                offset_in_item: px(0.0),
+            });
+            assert_eq!(this.thumbnail_list_state().logical_scroll_top().item_ix, 9);
+        });
     }
 
     #[gpui::test]
