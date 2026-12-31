@@ -44,7 +44,6 @@ pub struct PageDimensions {
 pub struct PdfMetadata {
     pub page_count: usize,
     pub page_dimensions: Vec<PageDimensions>,
-    pub outline: Vec<PdfOutlineEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,8 +78,12 @@ pub fn parse_metadata(pdf_bytes: &[u8]) -> Result<PdfMetadata> {
     Ok(PdfMetadata {
         page_count: page_dimensions.len(),
         page_dimensions,
-        outline: extract_outline(&pdf),
     })
+}
+
+pub fn parse_outline(pdf_bytes: &[u8]) -> Result<Vec<PdfOutlineEntry>> {
+    let pdf = open_pdf(pdf_bytes)?;
+    Ok(extract_outline(&pdf))
 }
 
 fn extract_outline(pdf: &Pdf) -> Vec<PdfOutlineEntry> {
@@ -902,9 +905,9 @@ mod tests {
                 "<< /Title (Chapter Two) /A << /S /GoTo /D [4 0 R /Fit] >> >>",
             ],
         );
-        let metadata = parse_metadata(&bytes)?;
+        let outline = parse_outline(&bytes)?;
         assert_eq!(
-            metadata.outline,
+            outline,
             vec![
                 PdfOutlineEntry {
                     title: "Chapter One".into(),
@@ -947,26 +950,19 @@ mod tests {
                 "<< /Title (Child) /Dest [4 0 R /Fit] /First 8 0 R >>",
             ],
         );
-        let metadata = parse_metadata(&bytes)?;
-        assert_eq!(metadata.outline.len(), 2);
+        let outline = parse_outline(&bytes)?;
+        assert_eq!(outline.len(), 2);
         assert_eq!(
-            metadata
-                .outline
-                .first()
-                .and_then(|entry| entry.target.as_ref()),
+            outline.first().and_then(|entry| entry.target.as_ref()),
             None
         );
-        assert_eq!(metadata.outline.get(1).map(|entry| entry.depth), Some(1));
+        assert_eq!(outline.get(1).map(|entry| entry.depth), Some(1));
         Ok(())
     }
 
     #[test]
     fn documents_without_bookmarks_have_an_empty_outline() -> Result<()> {
-        assert!(
-            parse_metadata(&linked_pdf(0, "", "", &[]))?
-                .outline
-                .is_empty()
-        );
+        assert!(parse_outline(&linked_pdf(0, "", "", &[]))?.is_empty());
         Ok(())
     }
 
