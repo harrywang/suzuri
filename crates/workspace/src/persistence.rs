@@ -6716,6 +6716,66 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn suzuri_reopened_files_use_the_last_used_window_size(cx: &mut gpui::TestAppContext) {
+        let app_state = cx.update(crate::AppState::test);
+        crate::tests::init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                "/root",
+                json!({ "old.txt": "", "used.txt": "", "new.txt": "", "project": {} }),
+            )
+            .await;
+
+        let small = size(px(640.0), px(480.0));
+        let large = size(px(1500.0), px(900.0));
+        for (path, resize_to, expected_size) in [
+            ("/root/project", Some(small), small),
+            ("/root/old.txt", Some(small), small),
+            ("/root/used.txt", Some(large), large),
+            ("/root/old.txt", None, large),
+            ("/root/new.txt", None, large),
+            ("/root/project", None, small),
+        ] {
+            let window = cx
+                .update(|cx| {
+                    crate::Workspace::new_local(
+                        vec![path.into()],
+                        app_state.clone(),
+                        None,
+                        None,
+                        None,
+                        crate::OpenMode::NewWindow,
+                        cx,
+                    )
+                })
+                .await
+                .unwrap()
+                .window;
+            window
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            if let Some(new_size) = resize_to {
+                gpui::VisualTestContext::from_window(window.into(), cx).simulate_resize(new_size);
+            }
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+
+            let window_size = window
+                .update(cx, |_, window, _| window.window_bounds().get_bounds().size)
+                .unwrap();
+            assert_eq!(window_size, expected_size, "size of the window for {path}");
+
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
     async fn test_empty_window_without_items_stays_in_session(cx: &mut gpui::TestAppContext) {
         crate::tests::init_test(cx);
 
