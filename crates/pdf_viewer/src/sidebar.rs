@@ -164,7 +164,13 @@ impl PdfViewer {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(outline) => this.sidebar.outline = Some(outline),
+                    Ok(outline) => {
+                        let empty = outline.is_empty();
+                        this.sidebar.outline = Some(outline);
+                        if empty {
+                            this.set_sidebar_mode(SidebarMode::Thumbnails, cx);
+                        }
+                    }
                     Err(error) => {
                         log::error!("pdf_viewer: failed to load outline: {error:#}");
                         this.sidebar.outline_error = Some("Could not load PDF outline".into());
@@ -225,7 +231,10 @@ impl PdfViewer {
     }
 
     fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
-        if self.sidebar.mode == mode {
+        if self.sidebar.mode == mode
+            || (mode == SidebarMode::Outline
+                && self.sidebar.outline.as_ref().is_some_and(Vec::is_empty))
+        {
             return;
         }
         self.sidebar.mode = mode;
@@ -261,6 +270,7 @@ impl PdfViewer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mode = self.sidebar.mode;
+        let no_outline = self.sidebar.outline.as_ref().is_some_and(Vec::is_empty);
         let viewer_id = cx.entity_id();
         if self.metadata.is_some()
             && self.sidebar.outline.is_none()
@@ -301,7 +311,12 @@ impl PdfViewer {
                             .shape(IconButtonShape::Square)
                             .icon_size(IconSize::Small)
                             .aria_label("Outline")
-                            .tooltip(Tooltip::text("Outline"))
+                            .disabled(no_outline)
+                            .tooltip(Tooltip::text(if no_outline {
+                                "This PDF has no outline"
+                            } else {
+                                "Outline"
+                            }))
                             .toggle_state(mode == SidebarMode::Outline)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_sidebar_mode(SidebarMode::Outline, cx)
@@ -881,6 +896,76 @@ mod tests {
             visible_outline_entries(&entries, &HashSet::from([0, 1])),
             vec![0, 4]
         );
+    }
+
+    #[gpui::test]
+    async fn empty_outline_switches_to_thumbnails_and_disables_outline_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        let (viewer, cx, _directory) = open_viewer_on(blank_pdf(10), cx).await;
+        viewer.update_in(cx, |this, window, cx| {
+            this.receive_outline(Task::ready(Ok(Vec::new())), cx);
+            this.toggle_sidebar(&ToggleSidebar, window, cx);
+            this.sidebar.thumbnail_pending = Some(0);
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.read_with(cx, |this, _| {
+            assert!(this.sidebar.mode == SidebarMode::Thumbnails);
+            assert_eq!(this.sidebar.outline, Some(Vec::new()));
+        });
+        let button = cx
+            .debug_bounds("ICON-ListTree")
+            .expect("outline button")
+            .center();
+        cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(button, MouseButton::Left, Modifiers::none());
+        redraw_sidebar(&viewer, cx);
+        viewer.update(cx, |this, cx| {
+            this.set_sidebar_mode(SidebarMode::Outline, cx);
+            assert!(this.sidebar.mode == SidebarMode::Thumbnails);
+        });
+        assert!(cx.debug_bounds("pdf-thumbnail-0").is_some());
+        assert!(cx.debug_bounds("pdf-collapse-outline").is_none());
+    }
+
+    #[gpui::test]
+    async fn outline_completion_preserves_the_selected_mode_and_errors_do_not_mean_empty(
+        cx: &mut TestAppContext,
+    ) {
+        let (viewer, cx, _directory) = open_viewer_on(blank_pdf(10), cx).await;
+        let (sender, receiver) = smol::channel::bounded(1);
+        viewer.update_in(cx, |this, window, cx| {
+            let task = cx.background_spawn(async move { Ok(receiver.recv().await?) });
+            this.receive_outline(task, cx);
+            this.toggle_sidebar(&ToggleSidebar, window, cx);
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.update(cx, |this, cx| {
+            assert!(this.sidebar.mode == SidebarMode::Outline);
+            assert!(this.sidebar.outline.is_none());
+            this.set_sidebar_mode(SidebarMode::Thumbnails, cx);
+            this.sidebar.thumbnail_pending = Some(0);
+        });
+        sender
+            .try_send(vec![outline_entry(0)])
+            .expect("complete outline");
+        redraw_sidebar(&viewer, cx);
+        viewer.update(cx, |this, cx| {
+            assert!(this.sidebar.mode == SidebarMode::Thumbnails);
+            this.set_sidebar_mode(SidebarMode::Outline, cx);
+            assert!(this.sidebar.mode == SidebarMode::Outline);
+            this.sidebar.clear_document(cx);
+            this.receive_outline(
+                Task::ready(Err(anyhow::anyhow!("outline parse failed"))),
+                cx,
+            );
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.read_with(cx, |this, _| {
+            assert!(this.sidebar.mode == SidebarMode::Outline);
+            assert!(this.sidebar.outline.is_none());
+            assert!(this.sidebar.outline_error.is_some());
+        });
     }
 
     #[test]
