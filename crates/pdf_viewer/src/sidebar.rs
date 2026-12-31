@@ -7,6 +7,7 @@ use gpui::{
     ListState, RenderImage, SharedString, Task, Window, deferred, img, list,
 };
 use ui::{Disclosure, IconButtonShape, Tooltip, WithScrollbar, prelude::*};
+use util::ResultExt;
 
 use super::pdf_renderer::{self, PageDimensions, PdfOutlineEntry};
 use super::{PdfViewer, ToggleSidebar};
@@ -43,6 +44,9 @@ pub(super) struct PdfSidebar {
     width: Option<gpui::Pixels>,
     mode: SidebarMode,
     collapsed: HashSet<usize>,
+    outline: Option<Vec<PdfOutlineEntry>>,
+    outline_task: Option<Task<()>>,
+    outline_error: Option<SharedString>,
     outline_scroll: Option<ListState>,
     visible_outline: Vec<usize>,
     thumbnail_scroll: Option<ListState>,
@@ -62,6 +66,7 @@ impl PdfSidebar {
             width: self.width,
             mode: self.mode,
             collapsed: self.collapsed.clone(),
+            outline: self.outline.clone(),
             ..Self::default()
         }
     }
@@ -74,6 +79,9 @@ impl PdfSidebar {
 
     pub(super) fn clear_document(&mut self, cx: &mut App) {
         self.stop_thumbnails();
+        self.outline_task = None;
+        self.outline = None;
+        self.outline_error = None;
         for (_, image) in self.thumbnails.drain() {
             cx.drop_image(image, None);
         }
@@ -141,6 +149,33 @@ fn thumbnail_scale(dimensions: &PageDimensions) -> f32 {
 }
 
 impl PdfViewer {
+    fn load_outline(&mut self, cx: &mut Context<Self>) {
+        let bytes = self.pdf_item.read(cx).pdf_bytes().clone();
+        let task = cx.background_spawn(async move { pdf_renderer::parse_outline(&bytes) });
+        self.receive_outline(task, cx);
+    }
+
+    fn receive_outline(
+        &mut self,
+        task: Task<anyhow::Result<Vec<PdfOutlineEntry>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.outline_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(outline) => this.sidebar.outline = Some(outline),
+                    Err(error) => {
+                        log::error!("pdf_viewer: failed to load outline: {error:#}");
+                        this.sidebar.outline_error = Some("Could not load PDF outline".into());
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+    }
+
     pub(super) fn toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
@@ -207,13 +242,12 @@ impl PdfViewer {
     }
 
     fn collapse_outline(&mut self, cx: &mut Context<Self>) {
-        let Some(metadata) = self.metadata.as_ref() else {
+        let Some(outline) = self.sidebar.outline.as_ref() else {
             return;
         };
-        self.sidebar.collapsed = metadata
-            .outline
+        self.sidebar.collapsed = outline
             .iter()
-            .zip(metadata.outline.iter().skip(1))
+            .zip(outline.iter().skip(1))
             .enumerate()
             .filter_map(|(index, (entry, next))| (entry.depth < next.depth).then_some(index))
             .collect();
@@ -228,6 +262,13 @@ impl PdfViewer {
     ) -> AnyElement {
         let mode = self.sidebar.mode;
         let viewer_id = cx.entity_id();
+        if self.metadata.is_some()
+            && self.sidebar.outline.is_none()
+            && self.sidebar.outline_task.is_none()
+            && self.sidebar.outline_error.is_none()
+        {
+            self.load_outline(cx);
+        }
         let body = if self.metadata.is_none() {
             div()
                 .p_3()
@@ -315,11 +356,29 @@ impl PdfViewer {
     }
 
     fn render_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let entries = self
-            .metadata
-            .as_ref()
-            .map(|metadata| metadata.outline.as_slice())
-            .unwrap_or_default();
+        if let Some(error) = self.sidebar.outline_error.clone() {
+            return v_flex()
+                .p_3()
+                .gap_1()
+                .child(Label::new(error).color(Color::Error))
+                .child(
+                    Button::new("pdf-retry-outline", "Retry").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.sidebar.outline_task = None;
+                            this.sidebar.outline_error = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element();
+        }
+        if self.sidebar.outline.is_none() {
+            return div()
+                .p_3()
+                .child(Label::new("Loading outline…").color(Color::Muted))
+                .into_any_element();
+        }
+        let entries = self.sidebar.outline.as_deref().unwrap_or_default();
         let visible = visible_outline_entries(entries, &self.sidebar.collapsed);
         if visible.is_empty() {
             return div()
@@ -369,21 +428,14 @@ impl PdfViewer {
                     state.clone(),
                     cx.processor(move |this, row: usize, _, cx| {
                         let entry = visible.get(row).and_then(|&index| {
-                            this.metadata.as_ref().and_then(|metadata| {
-                                metadata
-                                    .outline
-                                    .get(index)
-                                    .map(|entry| (index, entry.clone()))
+                            this.sidebar.outline.as_ref().and_then(|outline| {
+                                outline.get(index).map(|entry| (index, entry.clone()))
                             })
                         });
                         let Some((index, entry)) = entry else {
                             return div().into_any_element();
                         };
-                        let entries = this
-                            .metadata
-                            .as_ref()
-                            .map(|metadata| metadata.outline.as_slice())
-                            .unwrap_or_default();
+                        let entries = this.sidebar.outline.as_deref().unwrap_or_default();
                         let has_children = entries
                             .get(index + 1)
                             .is_some_and(|next| next.depth > entry.depth);
@@ -461,9 +513,10 @@ impl PdfViewer {
         cx: &mut Context<Self>,
     ) {
         let Some(entry) = self
-            .metadata
+            .sidebar
+            .outline
             .as_ref()
-            .and_then(|metadata| metadata.outline.get(index))
+            .and_then(|outline| outline.get(index))
         else {
             return;
         };
@@ -764,6 +817,49 @@ mod tests {
         )]))
     }
 
+    #[gpui::test]
+    async fn outline_loading_does_not_block_metadata_and_reload_discards_old_results(
+        cx: &mut TestAppContext,
+    ) {
+        let (viewer, cx, _directory) = open_viewer_on(blank_pdf(10), cx).await;
+        viewer.read_with(cx, |this, _| {
+            assert_eq!(this.page_count(), 10);
+            assert!(this.sidebar.outline.is_none());
+            assert!(this.sidebar.outline_task.is_none());
+        });
+        let (sender, receiver) = smol::channel::bounded(1);
+        viewer.update_in(cx, |this, window, cx| {
+            let task = cx.background_spawn(async move { Ok(receiver.recv().await?) });
+            this.receive_outline(task, cx);
+            this.toggle_sidebar(&ToggleSidebar, window, cx);
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.read_with(cx, |this, _| {
+            assert_eq!(this.page_count(), 10);
+            assert!(this.sidebar.outline.is_none());
+            assert!(this.scroll_handle.bounds().size.width > px(0.0));
+        });
+        viewer.update(cx, |this, cx| {
+            sender
+                .try_send(vec![outline_entry(0)])
+                .expect("complete old outline");
+            this.reload_document(cx);
+            this.sidebar.open = false;
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.read_with(cx, |this, _| {
+            assert!(this.sidebar.outline.is_none());
+            assert!(this.sidebar.outline_task.is_none());
+        });
+        viewer.update(cx, |this, cx| {
+            this.receive_outline(Task::ready(Ok(Vec::new())), cx);
+        });
+        cx.run_until_parked();
+        viewer.read_with(cx, |this, _| {
+            assert_eq!(this.sidebar.outline, Some(Vec::new()));
+        });
+    }
+
     #[test]
     fn collapsing_an_outline_hides_only_descendants() {
         let entries = vec![
@@ -871,9 +967,11 @@ mod tests {
     async fn outline_expansion_preserves_the_visible_entry_and_offset(cx: &mut TestAppContext) {
         let (viewer, cx, _directory) = open_viewer_on(blank_pdf(10), cx).await;
         viewer.update_in(cx, |this, window, cx| {
-            this.metadata.as_mut().expect("metadata").outline = (0..40)
-                .flat_map(|_| [outline_entry(0), outline_entry(1)])
-                .collect();
+            this.sidebar.outline = Some(
+                (0..40)
+                    .flat_map(|_| [outline_entry(0), outline_entry(1)])
+                    .collect(),
+            );
             this.toggle_sidebar(&ToggleSidebar, window, cx);
         });
         redraw_sidebar(&viewer, cx);
@@ -1231,8 +1329,7 @@ mod tests {
     async fn collapse_all_closes_nested_outline_groups_without_navigating(cx: &mut TestAppContext) {
         let (viewer, cx, _directory) = open_viewer_on(blank_pdf(10), cx).await;
         viewer.update_in(cx, |this, window, cx| {
-            this.metadata.as_mut().expect("metadata").outline =
-                [0, 1, 2, 0, 1].into_iter().map(outline_entry).collect();
+            this.sidebar.outline = Some([0, 1, 2, 0, 1].into_iter().map(outline_entry).collect());
             this.toggle_sidebar(&ToggleSidebar, window, cx);
         });
         for width in [MIN_SIDEBAR_WIDTH, 224.0, 420.0] {
@@ -1286,11 +1383,11 @@ mod tests {
     async fn outline_titles_wrap_and_reflow_without_exceeding_the_sidebar(cx: &mut TestAppContext) {
         let (viewer, cx, _directory) = open_viewer_on(blank_pdf(10), cx).await;
         viewer.update_in(cx, |this, window, cx| {
-            this.metadata.as_mut().expect("metadata").outline = [
+            this.sidebar.outline = Some([
                 "This is a long outline title that should wrap across several lines instead of being cut off at the right edge of the PDF sidebar.".to_string(),
                 "空白を含まない日本語の長い見出しも幅に応じて折り返されます".repeat(2),
                 "AnExtremelyLongUnbrokenOutlineTitleWithoutAnyWhitespace".repeat(2),
-            ].into_iter().zip([0, 1, 12]).map(|(title, depth)| PdfOutlineEntry { title, depth, target: None }).collect();
+            ].into_iter().zip([0, 1, 12]).map(|(title, depth)| PdfOutlineEntry { title, depth, target: None }).collect());
             this.toggle_sidebar(&ToggleSidebar, window, cx);
         });
         redraw_sidebar(&viewer, cx);
@@ -1377,7 +1474,7 @@ mod tests {
     ) {
         let (viewer, cx, _directory) = open_viewer_on(blank_pdf(10), cx).await;
         viewer.update_in(cx, |this, window, cx| {
-            this.metadata.as_mut().expect("metadata").outline = vec![
+            this.sidebar.outline = Some(vec![
                 PdfOutlineEntry {
                     title: "Section".into(),
                     depth: 0,
@@ -1391,7 +1488,7 @@ mod tests {
                     depth: 1,
                     target: None,
                 },
-            ];
+            ]);
             this.toggle_sidebar(&ToggleSidebar, window, cx);
         });
         redraw_sidebar(&viewer, cx);
