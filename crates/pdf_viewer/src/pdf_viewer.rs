@@ -320,7 +320,7 @@ impl PdfViewer {
     }
 
     fn reload_document(&mut self, cx: &mut Context<Self>) {
-        self.sidebar.clear_document(cx);
+        self.sidebar.prepare_reload(cx);
         self.cancel_token.store(true, Ordering::Relaxed);
         self.cancel_token = Arc::new(AtomicBool::new(false));
         self.pages_in_flight.clear();
@@ -370,6 +370,7 @@ impl PdfViewer {
                     // page dimensions, so it is not Copy.
                     let page_count = metadata.page_count;
                     this.metadata = Some(metadata);
+                    this.sidebar.metadata_pending = false;
                     // A recompile can shorten the document. Pages past the new
                     // end would otherwise sit in the cache forever, holding a
                     // texture each, because nothing re-renders or clears them.
@@ -1482,7 +1483,7 @@ impl Item for PdfViewer {
             let pdf_item = self.pdf_item.clone();
             Self::register_subscriptions(&pdf_item, cx);
             let (page_input, page_input_subscription) = Self::new_page_input(window, cx);
-            Self {
+            let mut viewer = Self {
                 pdf_item,
                 project: self.project.clone(),
                 focus_handle: cx.focus_handle(),
@@ -1526,7 +1527,11 @@ impl Item for PdfViewer {
                 page_input,
                 shown_page: None,
                 _page_input_subscription: page_input_subscription,
+            };
+            if viewer.metadata.is_none() || viewer.sidebar.metadata_pending {
+                viewer.load_metadata(cx);
             }
+            viewer
         })))
     }
 
