@@ -1048,6 +1048,8 @@ impl Vim {
             if vim.mode == Mode::VisualLine {
                 vim.update_editor(cx, |_, editor, cx| editor.prepare_linewise_edit(1, cx));
             }
+            // SUZURI: See `normal/rendered_blocks.rs`.
+            vim.show_source_before_action::<A>(cx);
             f(vim, action, window, cx);
         }));
         cx.on_release(|_, _| drop(subscription)).detach();
@@ -2058,6 +2060,8 @@ impl Vim {
         if text.is_empty() {
             return;
         }
+        // SUZURI: See `normal/rendered_blocks.rs`.
+        self.show_source_before_input(cx);
 
         match self.active_operator() {
             Some(Operator::FindForward { before, multiline }) => {

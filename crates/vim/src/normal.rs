@@ -4,6 +4,7 @@ mod delete;
 mod increment;
 pub(crate) mod mark;
 pub(crate) mod paste;
+mod rendered_blocks;
 pub(crate) mod repeat;
 mod scroll;
 pub(crate) mod search;
@@ -505,6 +506,8 @@ impl Vim {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // SUZURI: See `rendered_blocks.rs`.
+        self.show_source_before_edit(cx);
         let mut waiting_operator: Option<Operator> = None;
         match self.maybe_pop_operator() {
             Some(Operator::Object { around }) => match self.maybe_pop_operator() {

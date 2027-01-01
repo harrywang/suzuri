@@ -52,6 +52,8 @@ impl Vim {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // SUZURI: See `rendered_blocks.rs`.
+        self.show_source_before_edit(cx);
         self.store_visual_marks(window, cx);
         self.update_editor(cx, |vim, editor, cx| {
             let mut edits = Vec::new();
