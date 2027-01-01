@@ -190,7 +190,7 @@ impl PdfSidebar {
                 .filter_map(|path| unique.get(path).copied().flatten())
                 .collect();
             let visible = visible_outline_entries(&entries, &self.collapsed);
-            let state = ListState::new(visible.len(), ListAlignment::Top, px(100.0));
+            let state = ListState::new(visible.len(), ListAlignment::Top, px(100.0)).measure_all();
             if let Some((mut path, offset)) = snapshot.anchor {
                 let mut exact = true;
                 while !path.is_empty() {
@@ -546,10 +546,9 @@ impl PdfViewer {
                 )
                 .into_any_element();
         }
-        let state = self
-            .sidebar
-            .outline_scroll
-            .get_or_insert_with(|| ListState::new(visible.len(), ListAlignment::Top, px(100.0)));
+        let state = self.sidebar.outline_scroll.get_or_insert_with(|| {
+            ListState::new(visible.len(), ListAlignment::Top, px(100.0)).measure_all()
+        });
         if self.sidebar.visible_outline != visible {
             let offset = state.logical_scroll_top();
             let anchor = self
@@ -1130,6 +1129,38 @@ mod tests {
             this.toggle_sidebar(&ToggleSidebar, window, cx);
         });
         redraw_sidebar(&viewer, cx);
+        let maximum = viewer.read_with(cx, |this, _| {
+            let state = this.sidebar.outline_scroll.as_ref().expect("outline list");
+            let last = state
+                .bounds_for_item(79)
+                .expect("last row measured before scrolling");
+            let maximum = state.max_offset_for_scrollbar().y;
+            assert!(
+                (f32::from(maximum - (last.bottom() - state.viewport_bounds().bottom()))).abs()
+                    < 1.0
+            );
+            maximum
+        });
+        viewer.update(cx, |this, cx| {
+            this.sidebar
+                .outline_scroll
+                .as_ref()
+                .expect("outline list")
+                .scroll_to_end();
+            cx.notify();
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.read_with(cx, |this, _| {
+            assert_eq!(
+                this.sidebar
+                    .outline_scroll
+                    .as_ref()
+                    .expect("outline list")
+                    .max_offset_for_scrollbar()
+                    .y,
+                maximum
+            );
+        });
         viewer.update(cx, |this, cx| {
             this.sidebar
                 .outline_scroll
@@ -1162,6 +1193,15 @@ mod tests {
                 .logical_scroll_top();
             assert_eq!(offset.item_ix, 40);
             assert_eq!(offset.offset_in_item, px(9.0));
+            assert_eq!(
+                this.sidebar
+                    .outline_scroll
+                    .as_ref()
+                    .expect("restored outline")
+                    .max_offset_for_scrollbar()
+                    .y,
+                maximum
+            );
             this.set_sidebar_mode(SidebarMode::Thumbnails, cx);
             this.sidebar.thumbnail_pending = Some(0);
         });
