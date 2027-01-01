@@ -400,7 +400,10 @@ impl PdfViewer {
             .enumerate()
             .filter_map(|(index, (entry, next))| (entry.depth < next.depth).then_some(index))
             .collect();
-        self.sidebar.outline_scroll = None;
+        if let Some(state) = &self.sidebar.outline_scroll {
+            // The scrollbar retains this handle, so reset the position without replacing it.
+            state.scroll_to(ListOffset::default());
+        }
         cx.notify();
     }
 
@@ -1898,6 +1901,44 @@ mod tests {
         redraw_sidebar(&viewer, cx);
         viewer.read_with(cx, |this, _| {
             assert_eq!(this.sidebar.visible_outline, vec![0, 1, 3]);
+        });
+        viewer.update(cx, |this, cx| {
+            this.sidebar.outline = Some((0..80).map(|index| outline_entry(index % 2)).collect());
+            this.sidebar.collapsed.clear();
+            cx.notify();
+        });
+        redraw_sidebar(&viewer, cx);
+        let tracked_state = viewer.read_with(cx, |this, _| {
+            this.sidebar.outline_scroll.clone().expect("outline list")
+        });
+        let expanded_maximum = tracked_state.max_offset_for_scrollbar().y;
+        assert!(expanded_maximum > px(0.0));
+        let button = cx
+            .debug_bounds("pdf-collapse-outline")
+            .expect("collapse all button");
+        cx.simulate_mouse_down(button.center(), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(button.center(), MouseButton::Left, Modifiers::none());
+        redraw_sidebar(&viewer, cx);
+        assert_eq!(
+            tracked_state.item_count(),
+            40,
+            "the handle retained by the scrollbar must reflect collapsed rows"
+        );
+        assert!(tracked_state.max_offset_for_scrollbar().y < expanded_maximum);
+        viewer.update(cx, |_, cx| {
+            tracked_state.scroll_to_end();
+            cx.notify();
+        });
+        redraw_sidebar(&viewer, cx);
+        viewer.read_with(cx, |this, _| {
+            assert_eq!(
+                this.sidebar
+                    .outline_scroll
+                    .as_ref()
+                    .expect("outline list")
+                    .logical_scroll_top(),
+                tracked_state.logical_scroll_top()
+            );
         });
         viewer.update(cx, |this, cx| {
             this.set_sidebar_mode(SidebarMode::Thumbnails, cx)
