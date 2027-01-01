@@ -450,3 +450,27 @@ async fn test_quote_linewise_boundaries_preserve_source(cx: &mut gpui::TestAppCo
         );
     }
 }
+
+#[gpui::test]
+async fn test_closing_the_search_bar_renders_a_table_again(cx: &mut gpui::TestAppContext) {
+    let text = "plain\n\n| a |\n| --- |\n| fig |\n\nend\n";
+    let mut cx = markdown_context(cx, &format!("ˇ{text}")).await;
+    cx.disable_vim();
+    assert!(!cx.display_text().contains("| fig |"));
+
+    for _ in 0..2 {
+        cx.dispatch_action(search::buffer_search::Deploy::find());
+        cx.executor().run_until_parked();
+        cx.simulate_input("fig");
+        cx.executor().run_until_parked();
+        assert!(cx.display_text().contains("| fig |"));
+
+        cx.dispatch_action(search::buffer_search::Dismiss);
+        cx.executor().run_until_parked();
+        assert!(!cx.display_text().contains("| fig |"));
+    }
+
+    cx.simulate_input("X");
+    cx.executor().run_until_parked();
+    assert_eq!(cx.buffer_text(), text.replace("fig", "X"));
+}

@@ -4460,6 +4460,33 @@ async fn test_search_shows_source_only_where_the_current_match_is(cx: &mut TestA
     assert!(!shown.contains("| fig |"), "{shown:?}");
 }
 
+#[gpui::test]
+async fn test_closing_search_renders_the_block_again(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    for (before, block, after) in BLOCKS_THAT_STAY_RENDERED {
+        let text = format!("{before}{block}{after}");
+        cx.set_state(&format!("{text}ˇ"));
+        cx.executor().run_until_parked();
+
+        // The second round reopens search on the match the cursor is still on.
+        for _ in 0..2 {
+            search_to(&mut cx, "fig", 0);
+            assert_eq!(applied_block_count(&mut cx), 0, "{block:?}");
+            cx.update_editor(|editor, window, cx| editor.clear_matches(window, cx));
+            cx.executor().run_until_parked();
+            assert_eq!(applied_block_count(&mut cx), 1, "{block:?}");
+        }
+
+        // Later redraws must not bring the source back.
+        cx.update_editor(|editor, _, cx| apply_decorations(editor, cx));
+        assert_eq!(applied_block_count(&mut cx), 1, "{block:?}");
+
+        cx.simulate_input("X");
+        cx.executor().run_until_parked();
+        assert_eq!(cx.buffer_text(), text.replacen("fig", "X", 1));
+    }
+}
+
 // A search removes the widget its match is in, and skipping the decorations
 // afterwards left the raw source on screen (a regression from #263).
 #[gpui::test]
