@@ -4480,6 +4480,232 @@ async fn test_a_widget_the_editor_removed_is_put_back(cx: &mut TestAppContext) {
     }
 }
 
+/// Shows a block's source the way its `</>` button does.
+fn reveal_source_at(cx: &mut EditorTestContext, offset: usize) {
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let addon = editor
+            .addon_mut::<LivePreviewAddon>()
+            .expect("live preview is attached");
+        let range = addon
+            .applied_blocks
+            .iter()
+            .map(|block| block.range.clone())
+            .find(|range| {
+                range.start.to_offset(&snapshot).0 <= offset
+                    && offset <= range.end.to_offset(&snapshot).0
+            })
+            .expect("a block is rendered here");
+        addon.source_revealed = Some(range);
+        apply_decorations(editor, cx);
+    });
+    cx.executor().run_until_parked();
+}
+
+const BLOCKS_THAT_STAY_RENDERED: [(&str, &str, &str); 3] = [
+    (
+        "plain\n\n",
+        "| a | b |\n| --- | --- |\n| fig | 2 |\n| date | 3 |",
+        "\n\nend\n",
+    ),
+    ("plain\n\n", "![fig](missing.png)", "\n\nend\n"),
+    ("", "---\ntopic: fig\n---", "\n\nend\n"),
+];
+
+// The editor resolves a selection inside a widget to all of the widget's
+// source, so typing one letter on a table replaced the table with it.
+#[gpui::test]
+async fn test_editing_inside_a_rendered_block_edits_only_there(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    type Edit = (&'static str, fn(&mut EditorTestContext));
+    let edits: [Edit; 8] = [
+        ("type", |cx| cx.simulate_input("X")),
+        ("newline", |cx| cx.dispatch_action(editor::actions::Newline)),
+        ("paste", |cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
+            cx.dispatch_action(editor::actions::Paste)
+        }),
+        ("backspace", |cx| {
+            cx.dispatch_action(editor::actions::Backspace)
+        }),
+        ("delete", |cx| cx.dispatch_action(editor::actions::Delete)),
+        ("delete word", |cx| {
+            cx.dispatch_action(editor::actions::DeleteToPreviousWordStart {
+                ignore_newlines: false,
+                ignore_brackets: false,
+            })
+        }),
+        ("delete to line start", |cx| {
+            cx.dispatch_action(editor::actions::DeleteToBeginningOfLine::default())
+        }),
+        ("tab", |cx| cx.dispatch_action(editor::actions::Tab)),
+    ];
+    for (before, block, after) in BLOCKS_THAT_STAY_RENDERED {
+        let text = format!("{before}{block}{after}");
+        let word = text.find("fig").expect("in the text");
+        let (start, end) = (before.len(), before.len() + block.len());
+        for selection in [start..start, word..word, word..word + 3, end..end] {
+            for (name, edit) in &edits {
+                let results = [true, false].map(|revealed_first| {
+                    cx.set_state(&format!("{text}ˇ"));
+                    cx.executor().run_until_parked();
+                    // Replacing the text stretches the block the last round revealed.
+                    cx.update_editor(|editor, _, _| {
+                        if let Some(addon) = editor.addon_mut::<LivePreviewAddon>() {
+                            addon.source_revealed = None;
+                        }
+                    });
+                    select_offsets(&mut cx, selection.clone());
+                    assert_eq!(applied_block_count(&mut cx), 1, "{block:?}");
+                    if revealed_first {
+                        reveal_source_at(&mut cx, selection.start);
+                    }
+                    edit(&mut cx);
+                    cx.executor().run_until_parked();
+                    cx.buffer_text()
+                });
+                // Only deleting backward from the top of the file has nothing to do.
+                if selection.start > 0 {
+                    assert_ne!(results[0], text, "{name} at {selection:?} in {block:?}");
+                }
+                assert_eq!(
+                    results[1], results[0],
+                    "{name} at {selection:?} in {block:?}"
+                );
+            }
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_typing_on_a_block_reached_with_the_arrow_keys(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    for (before, block, after) in &BLOCKS_THAT_STAY_RENDERED[..2] {
+        cx.set_state(&format!("plain\nˇ\n{block}{after}"));
+        cx.executor().run_until_parked();
+        cx.dispatch_action(zed_actions::editor::MoveDown);
+        cx.executor().run_until_parked();
+        assert_eq!(applied_block_count(&mut cx), 1, "moving leaves it rendered");
+
+        cx.simulate_input("XY");
+        cx.executor().run_until_parked();
+        assert_eq!(cx.buffer_text(), format!("{before}XY{block}{after}"));
+        let shown = cx.update_editor(|editor, _, cx| editor.display_text(cx));
+        assert!(shown.contains("fig"), "the edit is visible: {shown:?}");
+    }
+}
+
+#[gpui::test]
+async fn test_typing_in_a_table_shows_its_source_until_the_cursor_leaves(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let text = "| a |\n| --- |\n| fig |\n\n| b |\n| --- |\n| fig |\n\nend\n";
+    cx.set_state(&format!("{text}ˇ"));
+    cx.executor().run_until_parked();
+    let cells = text
+        .match_indices("fig")
+        .map(|(start, _)| MultiBufferOffset(start)..MultiBufferOffset(start))
+        .collect::<Vec<_>>();
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges(cells)
+        });
+    });
+    cx.simulate_input("a");
+    cx.simulate_input("b");
+    cx.executor().run_until_parked();
+    let edited = text.replace("fig", "abfig");
+    assert_eq!(
+        cx.buffer_text(),
+        edited,
+        "each cursor types in its own table"
+    );
+
+    select_offsets(&mut cx, 8..8);
+    cx.simulate_input(" ");
+    cx.executor().run_until_parked();
+    assert_eq!(applied_block_count(&mut cx), 1, "its source stays shown");
+    let end = cx.buffer_text().len();
+    select_offsets(&mut cx, end..end);
+    assert_eq!(applied_block_count(&mut cx), 2);
+
+    cx.update_editor(|editor, window, cx| {
+        editor.undo(&Default::default(), window, cx);
+        editor.undo(&Default::default(), window, cx);
+        editor.undo(&Default::default(), window, cx);
+    });
+    cx.executor().run_until_parked();
+    assert_eq!(cx.buffer_text(), text);
+}
+
+#[gpui::test]
+async fn test_cutting_in_a_rendered_table(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let text = "plain\n\n| a |\n| --- |\n| fig |\n\nend\n";
+    let word = text.find("fig").expect("in the text");
+    let mut cut = |range: Range<usize>, action: Box<dyn gpui::Action>| {
+        cx.set_state(&format!("{text}ˇ"));
+        cx.executor().run_until_parked();
+        select_offsets(&mut cx, range);
+        cx.update_editor(|_, window, cx| window.dispatch_action(action, cx));
+        cx.executor().run_until_parked();
+        cx.buffer_text()
+    };
+    assert_eq!(
+        cut(word..word + 3, Box::new(editor::actions::Cut)),
+        text.replace("fig", "")
+    );
+    assert_eq!(
+        cut(word..word, Box::new(editor::actions::KillRingCut)),
+        text.replace("fig |", "")
+    );
+    // Nothing selected cuts the line, and a rendered table is one line.
+    assert_eq!(
+        cut(word..word, Box::new(editor::actions::Cut)),
+        "plain\n\n\n\nend\n"
+    );
+}
+
+#[gpui::test]
+async fn test_edit_keys_leave_a_read_only_table_rendered(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let text = "| a |\n| --- |\n| fig |\n\nend\n";
+    cx.set_state(&format!("{text}ˇ"));
+    cx.executor().run_until_parked();
+    let word = text.find("fig").expect("in the text");
+    select_offsets(&mut cx, word..word + 3);
+    cx.update_editor(|editor, _, _| editor.set_read_only(true));
+    cx.simulate_input("X");
+    cx.dispatch_action(editor::actions::Backspace);
+    cx.executor().run_until_parked();
+    assert_eq!(cx.buffer_text(), text);
+    assert_eq!(applied_block_count(&mut cx), 1);
+}
+
+#[gpui::test]
+async fn test_composing_text_in_a_rendered_table(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+
+    let mut cx = markdown_test_context(cx).await;
+    let text = "| a |\n| --- |\n| fig |\n\nend\n";
+    cx.set_state(&format!("{text}ˇ"));
+    cx.executor().run_until_parked();
+    let word = text.find("fig").expect("in the text");
+    select_offsets(&mut cx, word..word);
+    for composed in ["n", "ni"] {
+        cx.update_editor(|editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, composed, None, window, cx)
+        });
+        cx.executor().run_until_parked();
+        assert_eq!(
+            cx.buffer_text(),
+            text.replace("fig", &format!("{composed}fig"))
+        );
+    }
+    cx.update_editor(|editor, window, cx| editor.replace_text_in_range(None, "你", window, cx));
+    cx.executor().run_until_parked();
+    assert_eq!(cx.buffer_text(), text.replace("fig", "你fig"));
+}
+
 fn editor_top(cx: &mut EditorTestContext) -> Pixels {
     cx.update_editor(|editor, _, _| editor.last_bounds().expect("editor drawn").top())
 }
