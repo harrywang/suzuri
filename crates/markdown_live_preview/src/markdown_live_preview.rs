@@ -12,6 +12,7 @@
 use std::{
     any::TypeId,
     borrow::Cow,
+    cell::RefCell,
     collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
@@ -434,6 +435,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
                 })
                 .unwrap_or(false);
             if !handled {
+                prepare_edit(&weak_editor, cx);
                 cx.propagate();
             }
         }),
@@ -492,10 +494,13 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         move |_, _window, cx| {
             if !clear_selected_table_cells(&weak_editor, cx)
                 && !delete_selected_table_unit(&weak_editor, cx)
-                && !delete_adjacent_citation(&weak_editor, false, cx)
-                && !delete_adjacent_to_block(&weak_editor, false, cx)
             {
-                cx.propagate();
+                prepare_edit(&weak_editor, cx);
+                if !delete_adjacent_citation(&weak_editor, false, cx)
+                    && !delete_adjacent_to_block(&weak_editor, false, cx)
+                {
+                    cx.propagate();
+                }
             }
         },
     ));
@@ -504,13 +509,27 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         editor.register_action::<editor::actions::Delete>(move |_, _window, cx| {
             if !clear_selected_table_cells(&weak_editor, cx)
                 && !delete_selected_table_unit(&weak_editor, cx)
-                && !delete_adjacent_citation(&weak_editor, true, cx)
-                && !delete_adjacent_to_block(&weak_editor, true, cx)
             {
-                cx.propagate();
+                prepare_edit(&weak_editor, cx);
+                if !delete_adjacent_citation(&weak_editor, true, cx)
+                    && !delete_adjacent_to_block(&weak_editor, true, cx)
+                {
+                    cx.propagate();
+                }
             }
         }),
     );
+
+    subscriptions.extend([
+        prepare_edit_before::<editor::actions::Newline>(editor, cx),
+        prepare_edit_before::<editor::actions::Tab>(editor, cx),
+        prepare_edit_before::<editor::actions::DeleteToPreviousWordStart>(editor, cx),
+        prepare_edit_before::<editor::actions::DeleteToPreviousSubwordStart>(editor, cx),
+        prepare_edit_before::<editor::actions::DeleteToNextWordEnd>(editor, cx),
+        prepare_edit_before::<editor::actions::DeleteToNextSubwordEnd>(editor, cx),
+        prepare_edit_before::<editor::actions::DeleteToBeginningOfLine>(editor, cx),
+        prepare_edit_before::<editor::actions::DeleteToEndOfLine>(editor, cx),
+    ]);
 
     // A vertical motion into a rendered quote must resolve against its source
     // rows, so the quote is revealed before the editor's own handler runs. These
@@ -736,6 +755,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         drop_boundary: None,
         handle_press: None,
         source_revealed: None,
+        revealed_for_edit: RefCell::new(None),
         last_resize_at: None,
         image_move: None,
         callout_collapse: Vec::new(),
@@ -800,6 +820,10 @@ struct LivePreviewAddon {
     /// Block explicitly revealed via its `</>` button. Tables and images
     /// only show source through this, never from cursor overlap alone.
     source_revealed: Option<Range<Anchor>>,
+    /// The block an edit is about to change, for the next `apply_decorations`
+    /// to move into `source_revealed`. The editor asks which blocks to reveal
+    /// through a shared reference, hence the cell.
+    revealed_for_edit: RefCell<Option<Range<Anchor>>>,
     /// When a resize drag last wrote a width, so selection isn't cleared by
     /// the selection refresh that buffer edits trigger mid-drag.
     last_resize_at: Option<std::time::Instant>,
@@ -843,6 +867,48 @@ impl LivePreviewAddon {
             .map(|block| (block.range.clone(), block.block_id))
             .collect()
     }
+
+    /// The editor resolves a selection inside a widget to the widget's whole
+    /// source, so an edit there would replace an entire table or image.
+    fn blocks_to_reveal_before_edit(&self, editor: &Editor, cx: &App) -> Vec<CustomBlockId> {
+        if self.applied_blocks.is_empty() || editor.read_only(cx) {
+            return Vec::new();
+        }
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let selections = selection_offset_ranges(editor, &snapshot);
+        let mut reveal = Vec::new();
+        for block in self.applied_blocks.iter().filter(|block| !block.below) {
+            let start = block.range.start.to_offset(&snapshot).0;
+            let end = block.range.end.to_offset(&snapshot).0;
+            if selections
+                .iter()
+                .any(|selection| start <= selection.start && selection.end <= end)
+            {
+                self.revealed_for_edit.replace(Some(block.range.clone()));
+                reveal.push(block.block_id);
+            }
+        }
+        reveal
+    }
+}
+
+fn prepare_edit_before<A: gpui::Action>(
+    editor: &mut Editor,
+    cx: &mut Context<Editor>,
+) -> gpui::Subscription {
+    let weak_editor = cx.weak_entity();
+    editor.register_action::<A>(move |_, _, cx| {
+        prepare_edit(&weak_editor, cx);
+        cx.propagate();
+    })
+}
+
+/// Shows the source of a rendered block the selection is inside before an
+/// action edits it. Typed text reaches the same code through the editor.
+fn prepare_edit(weak_editor: &WeakEntity<Editor>, cx: &mut App) {
+    weak_editor
+        .update(cx, |editor, cx| editor.prepare_edit(cx))
+        .log_err();
 }
 
 fn reveal_editable_blocks_toward(editor: &mut Editor, upward: bool, cx: &mut Context<Editor>) {
@@ -884,12 +950,13 @@ impl Addon for LivePreviewAddon {
         cx: &mut Context<Editor>,
     ) -> Vec<CustomBlockId> {
         let candidates = self.editable_replacement_blocks();
-        if candidates.is_empty() {
+        if candidates.is_empty() && !matches!(motion, RowMotion::Edit) {
             return Vec::new();
         }
         let snapshot = editor.display_snapshot(cx);
         let selections = editor.selections.all::<Point>(&snapshot);
         match *motion {
+            RowMotion::Edit => self.blocks_to_reveal_before_edit(editor, cx),
             RowMotion::Vertical {
                 row_delta,
                 display_lines,
@@ -2190,7 +2257,12 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
     };
     let source_revealed = editor
         .addon::<LivePreviewAddon>()
-        .and_then(|addon| addon.source_revealed.clone())
+        .and_then(|addon| {
+            addon
+                .revealed_for_edit
+                .take()
+                .or_else(|| addon.source_revealed.clone())
+        })
         .filter(|revealed| {
             let start = revealed.start.to_point(&snapshot).row;
             let end = revealed.end.to_point(&snapshot).row;

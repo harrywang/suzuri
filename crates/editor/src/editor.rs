@@ -779,9 +779,16 @@ pub enum RowMotion {
     Linewise {
         rows: u32,
     },
+    /// An edit at the selections as they are. A selection inside a replacement block otherwise
+    /// resolves to the whole block, and typing one character replaces all of it.
+    Edit,
 }
 
 impl Editor {
+    pub fn prepare_edit(&mut self, cx: &mut Context<Self>) {
+        self.reveal_blocks_before(RowMotion::Edit, cx);
+    }
+
     pub fn prepare_vertical_navigation(
         &mut self,
         row_delta: i64,

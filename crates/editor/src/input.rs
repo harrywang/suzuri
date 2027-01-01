@@ -77,6 +77,8 @@ impl Editor {
         }
 
         self.unfold_buffers_with_selections(cx);
+        // SUZURI: Typing is not an action, so live preview cannot intercept it.
+        self.prepare_edit(cx);
 
         let selections = self.selections.all_adjusted(&self.display_snapshot(cx));
         let has_multiple_selections = selections.len() > 1;
