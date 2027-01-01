@@ -74,6 +74,7 @@ pub(super) struct PdfSidebar {
     pub(super) open: bool,
     width: Option<gpui::Pixels>,
     mode: SidebarMode,
+    outline_fallback: bool,
     collapsed: HashSet<usize>,
     outline: Option<Vec<PdfOutlineEntry>>,
     outline_task: Option<Task<()>>,
@@ -99,6 +100,7 @@ impl PdfSidebar {
             open: self.open,
             width: self.width,
             mode: self.mode,
+            outline_fallback: self.outline_fallback,
             collapsed: self.collapsed.clone(),
             outline: self.outline.clone(),
             reload_outline: self.reload_outline.clone(),
@@ -135,28 +137,29 @@ impl PdfSidebar {
     }
 
     pub(super) fn prepare_reload(&mut self, cx: &mut App) {
-        let outline = if let Some(entries) = self.outline.as_ref() {
-            let paths = outline_paths(entries);
-            let unique = unique_outline_paths(&paths);
-            let collapsed = self
-                .collapsed
-                .iter()
-                .filter_map(|index| {
-                    let path = paths.get(*index)?;
-                    (unique.get(path) == Some(&Some(*index))).then(|| path.clone())
-                })
-                .collect();
-            let anchor = self.outline_scroll.as_ref().and_then(|state| {
-                let offset = state.logical_scroll_top();
-                let index = *self.visible_outline.get(offset.item_ix)?;
-                let path = paths.get(index)?;
-                (unique.get(path) == Some(&Some(index)))
-                    .then(|| (path.clone(), offset.offset_in_item))
-            });
-            Some(OutlineSnapshot { collapsed, anchor })
-        } else {
-            self.reload_outline.take()
-        };
+        let outline =
+            if let Some(entries) = self.outline.as_ref().filter(|entries| !entries.is_empty()) {
+                let paths = outline_paths(entries);
+                let unique = unique_outline_paths(&paths);
+                let collapsed = self
+                    .collapsed
+                    .iter()
+                    .filter_map(|index| {
+                        let path = paths.get(*index)?;
+                        (unique.get(path) == Some(&Some(*index))).then(|| path.clone())
+                    })
+                    .collect();
+                let anchor = self.outline_scroll.as_ref().and_then(|state| {
+                    let offset = state.logical_scroll_top();
+                    let index = *self.visible_outline.get(offset.item_ix)?;
+                    let path = paths.get(index)?;
+                    (unique.get(path) == Some(&Some(index)))
+                        .then(|| (path.clone(), offset.offset_in_item))
+                });
+                Some(OutlineSnapshot { collapsed, anchor })
+            } else {
+                self.reload_outline.take()
+            };
         let thumbnail = if self.metadata_pending {
             self.reload_thumbnail.take()
         } else {
@@ -172,6 +175,12 @@ impl PdfSidebar {
     }
 
     fn restore_outline(&mut self, entries: Vec<PdfOutlineEntry>) {
+        // Multi-pass compilers can publish an empty outline before the final
+        // PDF. Keep the last usable snapshot until bookmarks return.
+        if entries.is_empty() {
+            self.outline = Some(entries);
+            return;
+        }
         if let Some(snapshot) = self.reload_outline.take() {
             let paths = outline_paths(&entries);
             let unique = unique_outline_paths(&paths);
@@ -277,8 +286,12 @@ impl PdfViewer {
                     Ok(outline) => {
                         let empty = outline.is_empty();
                         this.sidebar.restore_outline(outline);
-                        if empty {
-                            this.set_sidebar_mode(SidebarMode::Thumbnails, cx);
+                        if empty && this.sidebar.mode == SidebarMode::Outline {
+                            this.change_sidebar_mode(SidebarMode::Thumbnails, cx);
+                            this.sidebar.outline_fallback = true;
+                        } else if !empty && this.sidebar.outline_fallback {
+                            this.sidebar.outline_fallback = false;
+                            this.change_sidebar_mode(SidebarMode::Outline, cx);
                         }
                     }
                     Err(error) => {
@@ -344,6 +357,17 @@ impl PdfViewer {
     }
 
     fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
+        if mode == SidebarMode::Outline && self.sidebar.outline.as_ref().is_some_and(Vec::is_empty)
+        {
+            return;
+        }
+        // Clicking the already-selected thumbnail button is still an explicit
+        // choice, so it must cancel an automatic return to the outline.
+        self.sidebar.outline_fallback = false;
+        self.change_sidebar_mode(mode, cx);
+    }
+
+    fn change_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         if self.sidebar.mode == mode
             || (mode == SidebarMode::Outline
                 && self.sidebar.outline.as_ref().is_some_and(Vec::is_empty))
@@ -1208,6 +1232,102 @@ mod tests {
         });
         assert!(cx.debug_bounds("pdf-thumbnail-0").is_some());
         assert!(cx.debug_bounds("pdf-collapse-outline").is_none());
+    }
+
+    #[gpui::test]
+    async fn temporary_empty_outlines_preserve_state_and_respect_explicit_thumbnail_choices(
+        cx: &mut TestAppContext,
+    ) {
+        for choice in ["automatic", "before", "during"] {
+            let (viewer, cx, _directory) = open_viewer_on(blank_pdf(10), cx).await;
+            let entries: Vec<_> = (0..40)
+                .flat_map(|index| {
+                    [
+                        PdfOutlineEntry {
+                            title: format!("Chapter {index}"),
+                            depth: 0,
+                            target: None,
+                        },
+                        PdfOutlineEntry {
+                            title: "Section".into(),
+                            depth: 1,
+                            target: None,
+                        },
+                    ]
+                })
+                .collect();
+            viewer.update_in(cx, |this, window, cx| {
+                this.sidebar.outline = Some(entries.clone());
+                this.sidebar.collapsed.insert(0);
+                this.toggle_sidebar(&ToggleSidebar, window, cx);
+            });
+            redraw_sidebar(&viewer, cx);
+            viewer.update(cx, |this, cx| {
+                this.sidebar
+                    .outline_scroll
+                    .as_ref()
+                    .expect("outline list")
+                    .scroll_to(ListOffset {
+                        item_ix: 40,
+                        offset_in_item: px(7.0),
+                    });
+                if choice == "before" {
+                    this.set_sidebar_mode(SidebarMode::Thumbnails, cx);
+                }
+                cx.notify();
+            });
+            redraw_sidebar(&viewer, cx);
+            for _ in 0..2 {
+                viewer.update(cx, |this, cx| {
+                    this.sidebar.prepare_reload(cx);
+                    this.sidebar.metadata_pending = false;
+                    this.receive_outline(Task::ready(Ok(Vec::new())), cx);
+                    this.sidebar.thumbnail_pending = Some(0);
+                });
+                redraw_sidebar(&viewer, cx);
+                viewer.read_with(cx, |this, _| {
+                    assert!(this.sidebar.mode == SidebarMode::Thumbnails);
+                    assert!(this.sidebar.reload_outline.is_some());
+                    assert_eq!(this.sidebar.outline_fallback, choice != "before");
+                });
+            }
+            if choice == "during" {
+                let button = cx
+                    .debug_bounds("ICON-Image")
+                    .expect("thumbnail button")
+                    .center();
+                cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_up(button, MouseButton::Left, Modifiers::none());
+            }
+            viewer.update(cx, |this, cx| {
+                this.sidebar.prepare_reload(cx);
+                this.sidebar.metadata_pending = false;
+                this.receive_outline(Task::ready(Ok(entries)), cx);
+            });
+            redraw_sidebar(&viewer, cx);
+            viewer.read_with(cx, |this, _| {
+                let expected = if choice == "automatic" {
+                    SidebarMode::Outline
+                } else {
+                    SidebarMode::Thumbnails
+                };
+                assert!(
+                    this.sidebar.mode == expected,
+                    "unexpected mode for {choice}"
+                );
+                assert!(!this.sidebar.outline_fallback);
+                assert!(this.sidebar.reload_outline.is_none());
+                assert_eq!(this.sidebar.collapsed, HashSet::from([0]));
+                let offset = this
+                    .sidebar
+                    .outline_scroll
+                    .as_ref()
+                    .expect("restored outline")
+                    .logical_scroll_top();
+                assert_eq!(offset.item_ix, 40);
+                assert_eq!(offset.offset_in_item, px(7.0));
+            });
+        }
     }
 
     #[gpui::test]
