@@ -462,6 +462,18 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
                 && !(copy_selected_table_unit(&weak_editor, cx)
                     && delete_selected_table_unit(&weak_editor, cx))
             {
+                // With nothing selected, Cut takes the line, and a widget is one.
+                let has_selected_text = weak_editor
+                    .read_with(cx, |editor, cx| {
+                        let snapshot = editor.buffer().read(cx).snapshot(cx);
+                        selection_offset_ranges(editor, &snapshot)
+                            .iter()
+                            .any(|range| !range.is_empty())
+                    })
+                    .unwrap_or(false);
+                if has_selected_text {
+                    prepare_edit(&weak_editor, cx);
+                }
                 cx.propagate();
             }
         }),
@@ -529,6 +541,7 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         prepare_edit_before::<editor::actions::DeleteToNextSubwordEnd>(editor, cx),
         prepare_edit_before::<editor::actions::DeleteToBeginningOfLine>(editor, cx),
         prepare_edit_before::<editor::actions::DeleteToEndOfLine>(editor, cx),
+        prepare_edit_before::<editor::actions::KillRingCut>(editor, cx),
     ]);
 
     // A vertical motion into a rendered quote must resolve against its source

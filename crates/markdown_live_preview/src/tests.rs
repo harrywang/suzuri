@@ -4638,6 +4638,34 @@ async fn test_typing_in_a_table_shows_its_source_until_the_cursor_leaves(cx: &mu
 }
 
 #[gpui::test]
+async fn test_cutting_in_a_rendered_table(cx: &mut TestAppContext) {
+    let mut cx = markdown_test_context(cx).await;
+    let text = "plain\n\n| a |\n| --- |\n| fig |\n\nend\n";
+    let word = text.find("fig").expect("in the text");
+    let mut cut = |range: Range<usize>, action: Box<dyn gpui::Action>| {
+        cx.set_state(&format!("{text}ˇ"));
+        cx.executor().run_until_parked();
+        select_offsets(&mut cx, range);
+        cx.update_editor(|_, window, cx| window.dispatch_action(action, cx));
+        cx.executor().run_until_parked();
+        cx.buffer_text()
+    };
+    assert_eq!(
+        cut(word..word + 3, Box::new(editor::actions::Cut)),
+        text.replace("fig", "")
+    );
+    assert_eq!(
+        cut(word..word, Box::new(editor::actions::KillRingCut)),
+        text.replace("fig |", "")
+    );
+    // Nothing selected cuts the line, and a rendered table is one line.
+    assert_eq!(
+        cut(word..word, Box::new(editor::actions::Cut)),
+        "plain\n\n\n\nend\n"
+    );
+}
+
+#[gpui::test]
 async fn test_edit_keys_leave_a_read_only_table_rendered(cx: &mut TestAppContext) {
     let mut cx = markdown_test_context(cx).await;
     let text = "| a |\n| --- |\n| fig |\n\nend\n";
