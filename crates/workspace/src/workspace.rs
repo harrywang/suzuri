@@ -2462,6 +2462,17 @@ impl Workspace {
 
                 let (window_bounds, display) = if let Some(bounds) = window_bounds_override {
                     (Some(WindowBounds::Windowed(bounds)), None)
+                // SUZURI: begin. A window holding only files opens at the last used size, even
+                // when the file has a saved size of its own from an earlier window (#249).
+                } else if project_handle.read_with(cx, |project, cx| {
+                    let mut worktrees = project.visible_worktrees(cx).peekable();
+                    worktrees.peek().is_some()
+                        && worktrees.all(|worktree| worktree.read(cx).is_single_file())
+                }) && let Some((display, bounds)) =
+                    persistence::read_default_window_bounds(&kvp)
+                {
+                    (Some(bounds), Some(display))
+                // SUZURI: end
                 } else if let Some(workspace) = serialized_workspace.as_ref()
                     && let Some(display) = workspace.display
                     && let Some(bounds) = workspace.window_bounds.as_ref()
