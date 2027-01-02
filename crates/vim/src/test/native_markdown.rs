@@ -450,3 +450,133 @@ async fn test_quote_linewise_boundaries_preserve_source(cx: &mut gpui::TestAppCo
         );
     }
 }
+
+fn set_live_preview(cx: &mut VimTestContext, enabled: bool) {
+    cx.update(|_, cx| {
+        gpui::UpdateGlobal::update_global(cx, |store: &mut settings::SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .markdown_live_preview
+                    .get_or_insert_default()
+                    .enabled = Some(enabled);
+            })
+        })
+    });
+}
+
+/// What `keys` does with the cursor at `offset`: the text, and what was copied.
+fn result_of_keys(
+    cx: &mut VimTestContext,
+    text: &str,
+    offset: usize,
+    keys: &str,
+    rendered: bool,
+) -> (String, Option<String>) {
+    cx.set_state(&format!("{text}ˇ"), Mode::Normal);
+    cx.update_editor(|editor, window, cx| {
+        let offset = editor::MultiBufferOffset(offset);
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([offset..offset])
+        });
+    });
+    cx.executor().run_until_parked();
+    assert_eq!(cx.display_text().contains("fig"), !rendered);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("copied".into()));
+    cx.simulate_keystrokes(keys);
+    cx.simulate_keystrokes("escape");
+    cx.executor().run_until_parked();
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    (cx.buffer_text(), copied)
+}
+
+#[gpui::test]
+async fn test_editing_characters_in_a_rendered_block(cx: &mut gpui::TestAppContext) {
+    let mut cx = markdown_context(cx, "ˇ").await;
+    let commands = [
+        "x",
+        "3 x",
+        "shift-x",
+        "s X",
+        "r X",
+        "shift-r X Y",
+        "~",
+        "ctrl-a",
+        "a X",
+        "shift-i X",
+        "shift-a X",
+        "d w",
+        "d e",
+        "d b",
+        "d $",
+        "d 0",
+        "d l",
+        "d t |",
+        "d f |",
+        "d }",
+        "d {",
+        "shift-d",
+        "d i w",
+        "d a w",
+        "d i (",
+        "c w X",
+        "c i w X",
+        "shift-c X",
+        "g ~ w",
+        "g u w",
+        "g shift-u i w",
+        "y w",
+        "y i w",
+        "y s i w )",
+        "d s )",
+        "c s ) ]",
+        "v d",
+        "v e d",
+        "v i w d",
+        "v r X",
+        "v ~",
+        "v e c X",
+        "v e y",
+        "v i w p",
+        "ctrl-v d",
+        "shift-j",
+        "g shift-j",
+        "g q q",
+        "x .",
+        "d w u",
+    ];
+    let table = "plain\n\n| a | b |\n| --- | --- |\n| fig | (2) |\n| date | -3 |\n\nend word\n";
+    let image = "plain\n\n![a fig](missing.png)\n\nend word\n";
+    for (text, commands) in [(table, &commands[..]), (image, &["x", "d w", "c w X"][..])] {
+        let start = "plain\n\n".len();
+        let word = text.find("fig").expect("in the text");
+        let [expected, results] = [false, true].map(|rendered| {
+            set_live_preview(&mut cx, rendered);
+            let mut results = Vec::new();
+            for offset in [start, word] {
+                for keys in commands {
+                    let result = result_of_keys(&mut cx, text, offset, keys, rendered);
+                    results.push((offset, *keys, result));
+                }
+            }
+            results
+        });
+        for (result, expected) in results.iter().zip(&expected) {
+            assert_eq!(result, expected, "in {text:?}");
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_line_commands_take_a_whole_rendered_table(cx: &mut gpui::TestAppContext) {
+    let mut cx = markdown_context(cx, "ˇ").await;
+    let text = "plain\n\n| a |\n| --- |\n| fig |\n\nend\n";
+    let offset = text.find("fig").expect("in the text");
+    for (keys, expected) in [
+        ("d d", "plain\n\n\n\nend\n"),
+        ("shift-v d", "plain\n\n\n\nend\n"),
+        ("c c X", "plain\n\nX\n\nend\n"),
+    ] {
+        let (result, _) = result_of_keys(&mut cx, text, offset, keys, true);
+        assert_eq!(result, expected, "{keys:?}");
+    }
+}

@@ -747,6 +747,9 @@ impl Vim {
         }
         let forced_motion = Vim::take_forced_motion(cx);
         let active_operator = self.active_operator();
+        // SUZURI: See `normal/rendered_blocks.rs`.
+        let linewise = motion.default_kind().linewise();
+        self.show_source_before_operator(active_operator.as_ref(), linewise, cx);
         let mut waiting_operator: Option<Operator> = None;
         match self.mode {
             Mode::Normal | Mode::Replace | Mode::Insert => {
