@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -6,7 +7,8 @@ use gpui::RenderImage;
 use hayro::hayro_interpret::{InterpreterSettings, PageExt};
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::dict::keys::{
-    A, ANNOTS, D, DEST, DESTS, KIDS, LIMITS, NAMES, RECT, S, SUBTYPE, URI,
+    A, ANNOTS, D, DEST, DESTS, FIRST, KIDS, LIMITS, NAMES, NEXT, OUTLINES, RECT, S, SUBTYPE, TITLE,
+    URI,
 };
 use hayro::hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Rect, String as PdfString,
@@ -44,6 +46,13 @@ pub struct PdfMetadata {
     pub page_dimensions: Vec<PageDimensions>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfOutlineEntry {
+    pub title: String,
+    pub depth: usize,
+    pub target: Option<LinkTarget>,
+}
+
 pub struct RenderedPage {
     pub image: Arc<RenderImage>,
     pub page_width: u32,
@@ -70,6 +79,101 @@ pub fn parse_metadata(pdf_bytes: &[u8]) -> Result<PdfMetadata> {
         page_count: page_dimensions.len(),
         page_dimensions,
     })
+}
+
+pub fn parse_outline(pdf_bytes: &[u8]) -> Result<Vec<PdfOutlineEntry>> {
+    let pdf = open_pdf(pdf_bytes)?;
+    Ok(extract_outline(&pdf))
+}
+
+fn extract_outline(pdf: &Pdf) -> Vec<PdfOutlineEntry> {
+    let mut entries = Vec::new();
+    let Some(root) = pdf
+        .xref()
+        .get::<Dict<'_>>(pdf.xref().root_id())
+        .and_then(|catalog| catalog.get::<Dict<'_>>(OUTLINES))
+    else {
+        return entries;
+    };
+    let mut visited = HashSet::new();
+    extract_outline_level(
+        pdf,
+        root.get::<Dict<'_>>(FIRST),
+        0,
+        &mut visited,
+        &mut entries,
+    );
+    entries
+}
+
+fn extract_outline_level(
+    pdf: &Pdf,
+    mut node: Option<Dict<'_>>,
+    depth: usize,
+    visited: &mut HashSet<ObjectIdentifier>,
+    entries: &mut Vec<PdfOutlineEntry>,
+) {
+    // Broken PDFs can contain cycles or deeply nested outline dictionaries.
+    if depth >= 64 {
+        return;
+    }
+    while let Some(item) = node {
+        if entries.len() >= 10_000
+            || item
+                .obj_id()
+                .is_some_and(|identifier| !visited.insert(identifier))
+        {
+            break;
+        }
+        let title = item
+            .get::<PdfString>(TITLE)
+            .map(|title| decode_outline_title(title.as_bytes()))
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "Untitled".into());
+        entries.push(PdfOutlineEntry {
+            title,
+            depth,
+            target: link_target(pdf, &item),
+        });
+        extract_outline_level(
+            pdf,
+            item.get::<Dict<'_>>(FIRST),
+            depth + 1,
+            visited,
+            entries,
+        );
+        node = item.get::<Dict<'_>>(NEXT);
+    }
+}
+
+fn decode_outline_title(bytes: &[u8]) -> String {
+    if let Some(bytes) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        let units = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+        return char::decode_utf16(units)
+            .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+    }
+    if let Some(bytes) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    // Unmarked PDF text strings use PDFDocEncoding, not UTF-8 or Latin-1.
+    const DIACRITICS: [char; 8] = ['˘', 'ˇ', 'ˆ', '˙', '˝', '˛', '˚', '˜'];
+    const SPECIAL: [char; 32] = [
+        '•', '†', '‡', '…', '—', '–', 'ƒ', '⁄', '‹', '›', '−', '‰', '„', '“', '”', '‘', '’', '‚',
+        '™', 'ﬁ', 'ﬂ', 'Ł', 'Œ', 'Š', 'Ÿ', 'Ž', 'ı', 'ł', 'œ', 'š', 'ž', '\u{fffd}',
+    ];
+    bytes
+        .iter()
+        .map(|byte| match *byte {
+            0x18..=0x1f => DIACRITICS[usize::from(*byte - 0x18)],
+            0x80..=0x9f => SPECIAL[usize::from(*byte - 0x80)],
+            0xa0 => '€',
+            0x7f | 0xad => char::REPLACEMENT_CHARACTER,
+            byte => char::from(byte),
+        })
+        .collect()
 }
 
 fn pixmap_to_render_image(pixmap: &hayro::vello_cpu::Pixmap) -> Result<Arc<RenderImage>> {
@@ -786,6 +890,90 @@ mod tests {
     fn first_page_links(pdf_bytes: &[u8]) -> PageTextLayout {
         let pdf = open_pdf(pdf_bytes).expect("Failed to open PDF");
         extract_page_text(&pdf, 0).expect("Failed to extract text")
+    }
+
+    #[test]
+    fn outline_preserves_hierarchy_unicode_and_destinations() -> Result<()> {
+        let bytes = linked_pdf(
+            0,
+            "",
+            "/Outlines 7 0 R /Names << /Dests << /Names [(second) [4 0 R /Fit]] >> >>",
+            &[
+                "<< /First 8 0 R >>",
+                "<< /Title (Chapter One) /Dest [3 0 R /XYZ null 700 null] /First 9 0 R /Next 10 0 R >>",
+                "<< /Title <FEFF65E5672C8A9E> /Dest (second) >>",
+                "<< /Title (Chapter Two) /A << /S /GoTo /D [4 0 R /Fit] >> >>",
+            ],
+        );
+        let outline = parse_outline(&bytes)?;
+        assert_eq!(
+            outline,
+            vec![
+                PdfOutlineEntry {
+                    title: "Chapter One".into(),
+                    depth: 0,
+                    target: Some(LinkTarget::Page {
+                        index: 0,
+                        top: Some(92.0)
+                    })
+                },
+                PdfOutlineEntry {
+                    title: "日本語".into(),
+                    depth: 1,
+                    target: Some(LinkTarget::Page {
+                        index: 1,
+                        top: None
+                    })
+                },
+                PdfOutlineEntry {
+                    title: "Chapter Two".into(),
+                    depth: 0,
+                    target: Some(LinkTarget::Page {
+                        index: 1,
+                        top: None
+                    })
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn outline_keeps_groups_without_destinations_and_stops_cycles() -> Result<()> {
+        let bytes = linked_pdf(
+            0,
+            "",
+            "/Outlines 7 0 R",
+            &[
+                "<< /First 8 0 R >>",
+                "<< /Title (Group) /First 9 0 R /Next 8 0 R >>",
+                "<< /Title (Child) /Dest [4 0 R /Fit] /First 8 0 R >>",
+            ],
+        );
+        let outline = parse_outline(&bytes)?;
+        assert_eq!(outline.len(), 2);
+        assert_eq!(
+            outline.first().and_then(|entry| entry.target.as_ref()),
+            None
+        );
+        assert_eq!(outline.get(1).map(|entry| entry.depth), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn documents_without_bookmarks_have_an_empty_outline() -> Result<()> {
+        assert!(parse_outline(&linked_pdf(0, "", "", &[]))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn outline_title_decodes_pdf_doc_encoding_and_utf8() {
+        assert_eq!(
+            decode_outline_title(b"\x93office\x94 \x80 \xa0"),
+            "ﬁofficeﬂ • €"
+        );
+        assert_eq!(decode_outline_title("\u{feff}日本語".as_bytes()), "日本語");
+        assert_eq!(decode_outline_title(&[0xfe, 0xff, 0xd8, 0x00]), "\u{fffd}");
     }
 
     #[test]

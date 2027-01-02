@@ -3,7 +3,72 @@ use ui::prelude::*;
 use ui::{IconButton, IconName, IconSize, Tooltip};
 use workspace::{ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, item::ItemHandle};
 
-use super::{CopyDocumentText, FitToView, GoToPage, PdfViewer, ResetZoom, ZoomIn, ZoomOut};
+use super::{
+    CopyDocumentText, FitToView, GoToPage, PdfViewer, ResetZoom, ToggleSidebar, ZoomIn, ZoomOut,
+};
+
+#[derive(Default)]
+pub struct PdfSidebarToolbarButton {
+    pdf_view: Option<WeakEntity<PdfViewer>>,
+    subscription: Option<Subscription>,
+}
+
+impl PdfSidebarToolbarButton {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Render for PdfSidebarToolbarButton {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(pdf_view) = self.pdf_view.as_ref().and_then(WeakEntity::upgrade) else {
+            return div().into_any_element();
+        };
+        let open = pdf_view.read(cx).sidebar.open;
+        let pdf_view = pdf_view.downgrade();
+        h_flex()
+            .h_8()
+            .pr_1()
+            .debug_selector(|| "pdf-toggle-sidebar".into())
+            .child(
+                IconButton::new("pdf-toggle-sidebar", IconName::Menu)
+                    .icon_size(IconSize::Small)
+                    .aria_label("Toggle PDF sidebar")
+                    .toggle_state(open)
+                    .tooltip(|_, cx| Tooltip::for_action("Toggle PDF Sidebar", &ToggleSidebar, cx))
+                    .on_click(move |_, window, cx| {
+                        if let Some(pdf_view) = pdf_view.upgrade() {
+                            pdf_view.update(cx, |this, cx| {
+                                this.toggle_sidebar(&ToggleSidebar, window, cx)
+                            });
+                        }
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+impl EventEmitter<ToolbarItemEvent> for PdfSidebarToolbarButton {}
+
+impl ToolbarItemView for PdfSidebarToolbarButton {
+    fn set_active_pane_item(
+        &mut self,
+        active_pane_item: Option<&dyn ItemHandle>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ToolbarItemLocation {
+        self.pdf_view = None;
+        self.subscription = None;
+        if let Some(item) = active_pane_item.and_then(|item| item.downcast::<PdfViewer>()) {
+            self.subscription = Some(cx.observe(&item, |_, _, cx| cx.notify()));
+            self.pdf_view = Some(item.downgrade());
+            cx.notify();
+            ToolbarItemLocation::PrimaryLeft
+        } else {
+            ToolbarItemLocation::Hidden
+        }
+    }
+}
 
 pub struct PdfViewToolbarControls {
     pdf_view: Option<WeakEntity<PdfViewer>>,

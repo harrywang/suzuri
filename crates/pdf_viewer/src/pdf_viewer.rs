@@ -11,13 +11,14 @@ mod pdf_item;
 mod pdf_renderer;
 mod search;
 mod selection;
+mod sidebar;
 mod toolbar;
 
 use hayro::vello_cpu::color::palette::css::WHITE;
 
 pub use pdf_item::{PdfItem, is_pdf_path};
 pub use search::PdfSearchMatch;
-pub use toolbar::PdfViewToolbarControls;
+pub use toolbar::{PdfSidebarToolbarButton, PdfViewToolbarControls};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -47,6 +48,7 @@ use workspace::{
 };
 
 use pdf_renderer::{PageDimensions, PageTextLayout, PdfMetadata};
+use sidebar::{PdfSidebar, SidebarResize};
 
 const PAGE_GAP_PX: f32 = 20.0;
 /// Grey canvas showing on each side of a page at zoom 1.0, so a page reads
@@ -73,6 +75,8 @@ const RENDER_DEBOUNCE: Duration = Duration::from_millis(200);
 actions!(
     pdf_viewer,
     [
+        /// Toggle the PDF outline and thumbnail sidebar.
+        ToggleSidebar,
         /// Zoom in the PDF.
         ZoomIn,
         /// Zoom out the PDF.
@@ -122,6 +126,7 @@ pub struct PdfViewer {
     project: Entity<Project>,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    sidebar: PdfSidebar,
     metadata: Option<PdfMetadata>,
     /// Only ever mutated through `place_rendered_page` and
     /// `take_rendered_pages`, so no page's atlas tile can be orphaned.
@@ -239,6 +244,7 @@ impl PdfViewer {
             for image in take_rendered_pages(&mut this.rendered_pages) {
                 cx.drop_image(image, None);
             }
+            this.sidebar.clear_document(cx);
         })
         .detach();
     }
@@ -282,6 +288,7 @@ impl PdfViewer {
             project,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
+            sidebar: PdfSidebar::default(),
             metadata: None,
             rendered_pages: HashMap::new(),
             pages_in_flight: HashSet::new(),
@@ -313,6 +320,7 @@ impl PdfViewer {
     }
 
     fn reload_document(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.prepare_reload(cx);
         self.cancel_token.store(true, Ordering::Relaxed);
         self.cancel_token = Arc::new(AtomicBool::new(false));
         self.pages_in_flight.clear();
@@ -362,6 +370,7 @@ impl PdfViewer {
                     // page dimensions, so it is not Copy.
                     let page_count = metadata.page_count;
                     this.metadata = Some(metadata);
+                    this.sidebar.metadata_pending = false;
                     // A recompile can shorten the document. Pages past the new
                     // end would otherwise sit in the cache forever, holding a
                     // texture each, because nothing re-renders or clears them.
@@ -1297,6 +1306,7 @@ impl Render for PdfViewer {
             .id("PdfViewer")
             .key_context(key_context)
             .track_focus(&self.focus_handle(cx))
+            .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::zoom_in))
             .on_action(cx.listener(Self::zoom_out))
             .on_action(cx.listener(Self::reset_zoom))
@@ -1329,47 +1339,66 @@ impl Render for PdfViewer {
             // thumb scrolled away with the first page and its track's hit area
             // drifted, which made any drag leap to the last page.
             .child(
-                v_flex()
+                h_flex()
+                    .id("pdf-body")
                     .flex_1()
                     .min_h_0()
+                    .items_stretch()
+                    .on_drag_move::<SidebarResize>(cx.listener(Self::resize_sidebar))
+                    .on_drop::<SidebarResize>(|_, _, _| {})
+                    .when(self.sidebar.open, |row| {
+                        row.child(self.render_sidebar(window, cx))
+                    })
                     .child(
-                        div()
-                            .id("pdf-scroll-container")
+                        v_flex()
                             .flex_1()
-                            // The canvas behind the pages. Deliberately darker
-                            // than `editor_background`: white pages on a white
-                            // canvas have no visible edges, so breaks and
-                            // margins disappear — Word and Preview grey the
-                            // desk for the same reason.
-                            .bg(Self::canvas_color(cx))
-                            .overflow_y_scroll()
-                            // `handle_scroll_wheel` pans on horizontal deltas. Without
-                            // this, GPUI also feeds them to the vertical scroll, since
-                            // the container has no horizontal overflow, and a
-                            // shift-scroll moves the page diagonally.
-                            .restrict_scroll_to_axis()
-                            .track_scroll(&self.scroll_handle)
-                            .on_pinch(cx.listener(Self::handle_pinch))
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-                            .on_mouse_move(cx.listener(Self::handle_mouse_move))
-                            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-                            .cursor(CursorStyle::IBeam)
+                            .min_w_0()
+                            .min_h_0()
                             .child(
-                                // Listening on a child, not the container: a
-                                // child's scroll listener runs before the
-                                // container scrolls, so a zooming wheel can
-                                // stop it. Otherwise the view also scrolled by
-                                // the delta, sliding the page out from under
-                                // the cursor being zoomed around.
                                 div()
-                                    .id("pdf-zoom-surface")
-                                    .w_full()
-                                    .min_h_full()
-                                    .on_scroll(cx.listener(Self::handle_scroll_wheel))
-                                    .child(content),
-                            ),
-                    )
-                    .vertical_scrollbar_for(&self.scroll_handle, window, cx),
+                                    .id("pdf-scroll-container")
+                                    .flex_1()
+                                    // The canvas behind the pages. Deliberately darker
+                                    // than `editor_background`: white pages on a white
+                                    // canvas have no visible edges, so breaks and
+                                    // margins disappear — Word and Preview grey the
+                                    // desk for the same reason.
+                                    .bg(Self::canvas_color(cx))
+                                    .overflow_y_scroll()
+                                    // `handle_scroll_wheel` pans on horizontal deltas. Without
+                                    // this, GPUI also feeds them to the vertical scroll, since
+                                    // the container has no horizontal overflow, and a
+                                    // shift-scroll moves the page diagonally.
+                                    .restrict_scroll_to_axis()
+                                    .track_scroll(&self.scroll_handle)
+                                    .on_pinch(cx.listener(Self::handle_pinch))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::handle_mouse_down),
+                                    )
+                                    .on_mouse_move(cx.listener(Self::handle_mouse_move))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(Self::handle_mouse_up),
+                                    )
+                                    .cursor(CursorStyle::IBeam)
+                                    .child(
+                                        // Listening on a child, not the container: a
+                                        // child's scroll listener runs before the
+                                        // container scrolls, so a zooming wheel can
+                                        // stop it. Otherwise the view also scrolled by
+                                        // the delta, sliding the page out from under
+                                        // the cursor being zoomed around.
+                                        div()
+                                            .id("pdf-zoom-surface")
+                                            .w_full()
+                                            .min_h_full()
+                                            .on_scroll(cx.listener(Self::handle_scroll_wheel))
+                                            .child(content),
+                                    ),
+                            )
+                            .vertical_scrollbar_for(&self.scroll_handle, window, cx),
+                    ),
             )
     }
 }
@@ -1454,11 +1483,12 @@ impl Item for PdfViewer {
             let pdf_item = self.pdf_item.clone();
             Self::register_subscriptions(&pdf_item, cx);
             let (page_input, page_input_subscription) = Self::new_page_input(window, cx);
-            Self {
+            let mut viewer = Self {
                 pdf_item,
                 project: self.project.clone(),
                 focus_handle: cx.focus_handle(),
                 scroll_handle: ScrollHandle::new(),
+                sidebar: self.sidebar.clone_for_split(),
                 metadata: self.metadata.clone(),
                 // A page's image is owned by exactly one view, so the split
                 // starts empty and renders its own visible pages.
@@ -1497,7 +1527,11 @@ impl Item for PdfViewer {
                 page_input,
                 shown_page: None,
                 _page_input_subscription: page_input_subscription,
+            };
+            if viewer.metadata.is_none() || viewer.sidebar.metadata_pending {
+                viewer.load_metadata(cx);
             }
+            viewer
         })))
     }
 
@@ -1637,6 +1671,7 @@ mod navigation_tests {
     struct PdfViewerTestView {
         viewer: Entity<PdfViewer>,
         toolbar: Entity<PdfViewToolbarControls>,
+        sidebar_toolbar: Entity<PdfSidebarToolbarButton>,
     }
 
     impl Render for PdfViewerTestView {
@@ -1646,14 +1681,19 @@ mod navigation_tests {
             });
             v_flex()
                 .size_full()
-                .child(toolbar)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(self.sidebar_toolbar.clone())
+                        .child(toolbar),
+                )
                 .child(self.viewer.clone())
         }
     }
 
     /// A document of `page_count` blank Letter pages, with a cross-reference
     /// table whose offsets are real.
-    fn blank_pdf(page_count: usize) -> String {
+    pub(super) fn blank_pdf(page_count: usize) -> String {
         blank_pdf_with_links(page_count, "")
     }
 
@@ -1702,7 +1742,7 @@ mod navigation_tests {
         open_viewer_on(blank_pdf(10), cx).await
     }
 
-    async fn open_viewer_on(
+    pub(super) async fn open_viewer_on(
         pdf: String,
         cx: &mut TestAppContext,
     ) -> (Entity<PdfViewer>, &mut VisualTestContext, tempfile::TempDir) {
@@ -1744,12 +1784,22 @@ mod navigation_tests {
         let (test_view, cx) = cx.add_window_view(|window, cx| {
             let viewer = cx.new(|cx| PdfViewer::new(item, project, window, cx));
             let toolbar = cx.new(|_| PdfViewToolbarControls::new());
-            PdfViewerTestView { viewer, toolbar }
+            let sidebar_toolbar = cx.new(|_| PdfSidebarToolbarButton::new());
+            PdfViewerTestView {
+                viewer,
+                toolbar,
+                sidebar_toolbar,
+            }
         });
         let viewer = test_view.read_with(cx, |test_view, _| test_view.viewer.clone());
         let toolbar = test_view.read_with(cx, |test_view, _| test_view.toolbar.clone());
+        let sidebar_toolbar =
+            test_view.read_with(cx, |test_view, _| test_view.sidebar_toolbar.clone());
         cx.update(|window, cx| {
             toolbar.update(cx, |toolbar, cx| {
+                toolbar.set_active_pane_item(Some(&viewer as &dyn ItemHandle), window, cx);
+            });
+            sidebar_toolbar.update(cx, |toolbar, cx| {
                 toolbar.set_active_pane_item(Some(&viewer as &dyn ItemHandle), window, cx);
             });
         });
