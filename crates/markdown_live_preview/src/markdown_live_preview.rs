@@ -378,6 +378,21 @@ fn register_editor(editor: &mut Editor, window: Option<&mut Window>, cx: &mut Co
         }),
     );
 
+    // Closing the search bar clears the matches but leaves the selection where
+    // it was, so no selection change hides the source the search revealed.
+    subscriptions.push(
+        cx.subscribe_self(|editor, _: &workspace::searchable::SearchEvent, cx| {
+            if editor.selection_is_from_search()
+                && !has_search_matches(editor)
+                && editor
+                    .addon_mut::<LivePreviewAddon>()
+                    .is_some_and(|addon| addon.source_revealed.take().is_some())
+            {
+                apply_decorations(editor, cx);
+            }
+        }),
+    );
+
     // The editor does not re-emit hunk expansion as an `EditorEvent`, so the
     // recompute that hides the preview while a diff is expanded (see
     // `extract_markers`) needs the multibuffer's own event.
@@ -2168,6 +2183,10 @@ fn touches_selection(selections: &[Range<usize>], span: &Range<usize>) -> bool {
         .any(|selection| selection.start <= span.end && span.start <= selection.end)
 }
 
+fn has_search_matches(editor: &Editor) -> bool {
+    editor.has_background_highlights(HighlightKey::BufferSearchHighlights)
+}
+
 fn editor_reveals_source(editor: &Editor) -> bool {
     editor
         .addon::<LivePreviewAddon>()
@@ -2284,7 +2303,7 @@ fn apply_decorations(editor: &mut Editor, cx: &mut Context<Editor>) {
         .or_else(|| {
             // The editor can neither highlight a match inside a widget nor
             // scroll to it, so a search shows the source instead.
-            if !editor.selection_is_from_search() {
+            if !editor.selection_is_from_search() || !has_search_matches(editor) {
                 return None;
             }
             markers
